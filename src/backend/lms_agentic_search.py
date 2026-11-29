@@ -14,14 +14,36 @@ import unicodedata
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from difflib import SequenceMatcher
-from typing import List, Dict, Any, Optional, Literal, TypedDict, Set, Callable, TypeVar
+from typing import List, Dict, Any, Optional, Literal, TypedDict, Set, Callable, Tuple, TypeVar
 from pydantic import BaseModel, Field, ValidationError
 import json
 import dotenv
+import httpx
 
 dotenv.load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
-from src.backend.shelfmark_normalizer import detect_shelfmarks, ShelfmarkNormalizer
+from src.backend.shelfmark_normalizer import (
+    detect_shelfmarks,
+    find_shelfmark_source,
+    shelfmarks_equivalent,
+    ShelfmarkNormalizer,
+)
+from src.backend.quote_check import (
+    GAP_MARKER,
+    QUOTE_CHECK_COUNT_KEYS,
+    build_quote_haystacks,
+    check_quotations,
+    delete_sentences_with_gaps,
+    extract_quotations,
+    find_quote_source_number,
+    find_supporting_quote_source,
+    has_answer_prose,
+    insert_gap_markers,
+    normalize_for_quote_match,
+    sentences_overlapping,
+    smoothing_violation,
+    split_sentences,
+)
 from src.backend.genizah_terminology import (
     aliases_for_concept,
     expand_query_aliases,
@@ -35,6 +57,7 @@ from src.backend.search_service import search_service, SearchRequest, DocumentMe
 from src.backend.search_bibliography import bibliography_search_service, BibliographyHybridSearchRequest
 from src.backend.neo4j_service import neo4j_service, build_direct_work_link
 from src.backend.missing_fragments import missing_fragment_tracker
+from src.backend.lms_uptime import serving_instance
 logger = logging.getLogger(__name__)
 
 Operation = TypeVar("Operation", bound=Callable[..., Any])
@@ -47,11 +70,27 @@ _REQUEST_METRICS: ContextVar[Optional[Dict[str, Any]]] = ContextVar("_REQUEST_ME
 _CURRENT_STAGE: ContextVar[str] = ContextVar("_CURRENT_STAGE", default="")
 
 
+def llm_finish_reason(result: Any) -> Optional[str]:
+    """Read ``choices[0].finish_reason`` from a raw chat-completion response.
+
+    :param result: Raw chat-completion response (any shape is tolerated).
+    :returns: The finish reason (``"stop"``, ``"length"``, ``"tool_calls"`` ...),
+        or ``None`` when the response does not report one.
+    :rtype: Optional[str]
+    """
+    choices = result.get("choices") if isinstance(result, dict) else None
+    if not choices or not isinstance(choices[0], dict):
+        return None
+    reason = choices[0].get("finish_reason")
+    return str(reason) if reason else None
+
+
 def record_llm_call(model: str, result: Dict[str, Any], seconds: float, with_tools: bool = False) -> None:
     """Record one LM Studio call in the current request's metrics, if any.
 
     :param model: Model id the request was served by.
-    :param result: Raw chat-completion response (its ``usage`` block is read).
+    :param result: Raw chat-completion response (its ``usage`` block and
+        ``choices[0].finish_reason`` are read).
     :param seconds: Wall time of the HTTP call.
     :param with_tools: Whether the call used function calling.
     """
@@ -69,6 +108,8 @@ def record_llm_call(model: str, result: Dict[str, Any], seconds: float, with_too
         # Thinking models spend output budget reasoning before answering;
         # LM Studio reports that share separately when it can.
         "reasoning_tokens": details.get("reasoning_tokens"),
+        # "length" means the output hit max_tokens and was cut off.
+        "finish_reason": llm_finish_reason(result),
         "seconds": round(seconds, 3),
     })
 
@@ -84,8 +125,14 @@ class LMStudioGateway:
     stand.
     """
 
-    def __init__(self) -> None:
-        self._max_concurrency = max(1, int(os.getenv("LM_STUDIO_MAX_CONCURRENCY", "1")))
+    def __init__(self, max_concurrency: Optional[int] = None) -> None:
+        """
+        :param max_concurrency: Calls admitted at once; ``None`` reads
+            ``LM_STUDIO_MAX_CONCURRENCY`` (default 1).
+        """
+        if max_concurrency is None:
+            max_concurrency = int(os.getenv("LM_STUDIO_MAX_CONCURRENCY", "1"))
+        self._max_concurrency = max(1, max_concurrency)
         self._semaphore: Optional[Any] = None
         self.waiting = 0
         self.active = 0
@@ -152,6 +199,15 @@ class ModelUnavailableError(RuntimeError):
     """
 
 
+class MalformedCompletionError(ModelUnavailableError):
+    """LM Studio answered 2xx with a body that is not a chat completion.
+
+    Handled as an outage wherever ``ModelUnavailableError`` is caught; an
+    optional call such as follow-up resolution may degrade on it instead of
+    aborting the request.
+    """
+
+
 LOCAL_MODEL_CAPACITY_MESSAGE = (
     "**The AI Assistant is temporarily unavailable** — the language model is out of memory "
     "or busy with another workload on the same machine.\n\n"
@@ -162,6 +218,48 @@ LOCAL_MODEL_CAPACITY_MESSAGE = (
     "[Why does this happen?](/faq#hardware) — with funding for a dedicated serving machine, "
     "this would not occur."
 )
+
+
+ROUTER_FALLBACK_MODES = ("none", "spine")
+
+
+class RouterHostError(ModelUnavailableError):
+    """A router-model call failed on the router host.
+
+    Same type family and user-facing message as :class:`ModelUnavailableError`,
+    so code that does not fall back behaves exactly as before; ``reason`` is
+    what ``ROUTER_FALLBACK=spine`` records.
+    """
+
+    def __init__(self, reason: str) -> None:
+        """
+        :param reason: ``host_connect`` | ``host_timeout`` | ``host_http_error``
+            | ``model_unavailable``.
+        """
+        super().__init__(LOCAL_MODEL_CAPACITY_MESSAGE)
+        self.reason = reason
+
+
+def router_failure_reason(exc: BaseException) -> Optional[str]:
+    """Name a router-host failure that the spine fallback absorbs.
+
+    :param exc: Exception raised by a router-model call.
+    :returns: ``host_connect``, ``host_timeout``, ``host_http_error`` or
+        ``model_unavailable``; ``None`` for anything else (a bug, a malformed
+        reply), which keeps failing the turn as before.
+    :rtype: Optional[str]
+    """
+    if isinstance(exc, RouterHostError):
+        return exc.reason
+    if isinstance(exc, httpx.ConnectTimeout):
+        return "host_connect"
+    if isinstance(exc, httpx.TimeoutException):
+        return "host_timeout"
+    if isinstance(exc, httpx.TransportError):
+        return "host_connect"
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500:
+        return "host_http_error"
+    return None
 
 
 def _is_model_unavailable_error(response: Any) -> bool:
@@ -230,6 +328,54 @@ else:
 # failed (nearest-neighbor garbage rather than genuine matches). Trigger retry.
 SIMILARITY_THRESHOLD = 0.4
 MAX_VERIFICATION_REPAIR_ATTEMPTS = 3
+# What happens to a quotation or shelf mark the sources do not contain:
+# "delete" removes its sentence before the claim verifier runs; "repair" is
+# the rollback to the verifier hard gate plus targeted repair rounds.
+QUOTE_FAILURE_MODES = ("delete", "repair")
+DEFAULT_QUOTE_FAILURE_MODE = "delete"
+# Below this many characters, what remains after the final repair round's
+# removals is too thin to present; the verified extractive fallback is
+# returned instead. Deletions by the quote check or by a KEEP-protocol repair
+# fall back only when nothing at all remains: a short but correct answer
+# ships (Isaac, 2026-10-11).
+MIN_PRESENTABLE_ANSWER_CHARS = 200
+# Hard failures from the deterministic matchers (repair mode only); every
+# other type is model-judged and follows the repair KEEP protocol.
+DETERMINISTIC_CLAIM_TYPES = ("quote", "shelf_mark")
+# Request totals of the repair KEEP protocol, reported in metrics["repair"].
+REPAIR_COUNT_KEYS = ("keeps_verified", "keeps_rejected", "forced_removals")
+# A sentence kept by a verified KEEP stays protected when the repair only
+# put a connective of at most this many words in front of it ("Still, ...").
+KEPT_SENTENCE_MAX_CONNECTIVE_WORDS = 3
+# Typography an echoed paragraph may change without changing its text (Latin
+# and Hebrew quote marks, dashes, maqaf and Unicode hyphens); quote marks stay
+# quote marks, so removing a quotation's marks is still an edit.
+_ECHO_TYPOGRAPHY = str.maketrans({
+    "‘": "'", "’": "'", "‛": "'", "׳": "'", "“": '"', "”": '"', "„": '"', "״": '"',
+    "–": "-", "—": "-", "־": "-", "‐": "-", "‑": "-", "−": "-",
+})
+# Words that may not be among the few a repair puts in front of a kept
+# sentence: a negation reverses it (digits are refused separately).
+_KEPT_PREFIX_NEGATIONS = frozenset({"not", "never", "no", "none", "nor", "לא", "אין", "אל", "בלי"})
+# The one smoothing call after a quote deletion rewrites at most this many
+# affected paragraphs; further ones ship unsmoothed.
+QUOTE_SMOOTHING_MAX_PARAGRAPHS = 3
+QUOTE_SMOOTHING_MAX_TOKENS = 1024
+# On the 35B only "none" turns thinking off ("low" still thinks for thousands
+# of tokens; "off" is an HTTP 400).
+DEFAULT_QUOTE_SMOOTHING_REASONING_EFFORT = "none"
+QUOTE_SMOOTHING_INSTRUCTIONS = (
+    f"Fix only the transition at {GAP_MARKER} and any reference left dangling by the removal. "
+    "Keep every other word. Add no facts, names, numbers, quotations, citations or shelf marks. "
+    "Remove the marker.\n"
+    "Make the smallest fix: prefer replacing a pronoun left without its referent by the name "
+    "already used in the paragraph, or adding one short connective; add a new sentence only if "
+    "nothing else works; do not summarise."
+)
+QUOTE_REMOVAL_NOTE_EN = (
+    "_Some quoted statements were removed because they could not be found in the sources._"
+)
+QUOTE_REMOVAL_NOTE_HE = "_חלק מהציטוטים הוסרו משום שלא נמצאו במקורות._"
 # Total character budget for bibliography evidence in LLM prompts. Keeps the
 # synthesis/verification prompt within the loaded model context (Hebrew-heavy
 # pages tokenize near one token per character, so budget conservatively).
@@ -386,7 +532,8 @@ class AgenticRAGResponse(BaseModel):
         default_factory=dict,
         description="Run metrics: total_seconds, stage_timings, stage_calls, "
                     "verification_cycles, repair_attempts, llm_calls (per-call model, "
-                    "stage, tokens, seconds), synthesis_model",
+                    "stage, tokens, finish_reason, seconds), llm_by_stage (per-stage "
+                    "totals plus finish_reasons counts), synthesis_model",
     )
 
 
@@ -440,6 +587,28 @@ class AgenticRAGState(TypedDict):
     # cycles ran (evaluation of synthesis models depends on both).
     stage_timings: Dict[str, float]
     stage_calls: Dict[str, int]
+    # Outcome of the deterministic quote check (mode, verified claims,
+    # unverified spans, counts, smoothing); {} until that check runs.
+    quote_check: Dict[str, Any]
+    # The last repair changed nothing (or had nothing it could anchor), so a
+    # re-verify would only repeat the same verdict.
+    repair_noop: bool
+    # The last repair applied no model text: every rejected claim was kept
+    # with a verified source quote or its unchanged sentence was removed by
+    # offset, so there is nothing new to verify.
+    repair_deterministic: bool
+    # Request totals across repair rounds: keeps_verified, keeps_rejected,
+    # forced_removals (see _repair_answer_node).
+    repair_counts: Dict[str, int]
+    # Sentence kept by a verified KEEP -> its "Disputed: ..." flag reason; a
+    # later contradicted verdict on it is a soft flag, not a hard failure.
+    disputed_sentences: Dict[str, str]
+    # The last verification pass could not reach the verification model; the
+    # draft is kept with a visible "could not be double-checked" flag.
+    verification_unavailable: bool
+    # First router-host failure that ROUTER_FALLBACK=spine absorbed this turn
+    # (host_connect | host_timeout | host_http_error | model_unavailable).
+    router_fallback: Optional[str]
 
 
 # ============================================================================
@@ -477,6 +646,418 @@ def should_retry_verification(failure_count: int) -> bool:
     :rtype: bool
     """
     return 0 < failure_count <= MAX_VERIFICATION_REPAIR_ATTEMPTS
+
+
+def resolve_quote_failure_mode(raw_value: Optional[str]) -> str:
+    """Validate the ``QUOTE_FAILURE_MODE`` setting.
+
+    :param raw_value: The environment value, or ``None`` when unset.
+    :returns: ``"delete"`` or ``"repair"``; unset or empty values give the
+        default, and an unknown value logs a warning and gives the default.
+    :rtype: str
+    """
+    mode = (raw_value or "").strip().lower()
+    if mode in QUOTE_FAILURE_MODES:
+        return mode
+    if mode:
+        logger.warning(
+            "Unknown QUOTE_FAILURE_MODE %r; expected one of %s. Using %r.",
+            raw_value, ", ".join(QUOTE_FAILURE_MODES), DEFAULT_QUOTE_FAILURE_MODE,
+        )
+    return DEFAULT_QUOTE_FAILURE_MODE
+
+
+def resolve_quote_smoothing_model(
+    raw_value: Optional[str],
+    verification_model: str,
+    router_model: str,
+) -> str:
+    """Resolve the ``QUOTE_SMOOTHING_MODEL`` setting, refusing a 4B model.
+
+    Smoothing sends a ``json_schema`` response format, which segfaulted the
+    MLX engine on qwen/qwen3-4b-2507, and the code defaults of both
+    ``VERIFICATION_MODEL`` and ``ROUTER_MODEL`` are that 4B. So a resolved
+    model that is empty, equals the router model, or contains ``qwen3-4b``
+    disables smoothing with one warning. An explicitly empty value is a
+    deliberate opt-out and only logs at info level.
+
+    :param raw_value: The environment value: ``None`` when unset (use the
+        verification model), ``""`` to disable smoothing.
+    :param verification_model: The configured verification model id.
+    :param router_model: The configured router model id.
+    :returns: The smoothing model id, or ``""`` when smoothing is disabled.
+    :rtype: str
+    """
+    if raw_value is not None and not raw_value.strip():
+        logger.info("QUOTE_SMOOTHING_MODEL is set empty; quote smoothing is disabled")
+        return ""
+    model = (verification_model if raw_value is None else raw_value).strip()
+    if not model or model == router_model.strip() or "qwen3-4b" in model.lower():
+        logger.warning(
+            "Quote smoothing disabled: model %r is empty, the router model, or a 4B model, "
+            "which must never receive a json_schema response format",
+            model,
+        )
+        return ""
+    return model
+
+
+def build_quote_smoothing_prompt(marked_paragraphs: Dict[int, str]) -> str:
+    """Build the smoothing prompt for the paragraphs that lost a sentence.
+
+    The prompt carries only the post-deletion paragraphs, each with a gap
+    marker where a sentence was removed; it carries no evidence.
+
+    :param marked_paragraphs: Paragraph index mapped to its text with gap
+        markers.
+    :returns: The user message for the smoothing call.
+    :rtype: str
+    """
+    sections = "\n\n".join(
+        f"PARAGRAPH {index}:\n{text}" for index, text in sorted(marked_paragraphs.items())
+    )
+    return (
+        "You are a conservative copy editor. In each paragraph below, one or more sentences "
+        f"were removed where {GAP_MARKER} appears.\n\n"
+        f"{QUOTE_SMOOTHING_INSTRUCTIONS}\n"
+        "Keep the paragraph's language and markdown as they are.\n\n"
+        f"{sections}\n\n"
+        "Return one revision for every listed paragraph index, with the full revised_text."
+    )
+
+
+def summarize_smoothing(outcomes: Dict[int, str]) -> str:
+    """Reduce per-paragraph smoothing outcomes to one status.
+
+    :param outcomes: Paragraph index mapped to ``"applied"``,
+        ``"rejected:<reason>"`` or ``"skipped"`` (over the paragraph cap).
+    :returns: ``"applied"`` when at least one paragraph was smoothed,
+        otherwise the first rejection in paragraph order, otherwise
+        ``"skipped"``.
+    :rtype: str
+    """
+    ordered = [outcomes[index] for index in sorted(outcomes)]
+    if "applied" in ordered:
+        return "applied"
+    return next((outcome for outcome in ordered if outcome.startswith("rejected:")), "skipped")
+
+
+def route_after_quote_check(state: Dict[str, Any]) -> str:
+    """Choose the graph edge after the deterministic quote check.
+
+    :param state: Pipeline state after ``check_quotes``.
+    :returns: ``"finalize"`` when quote deletion left no answer prose,
+        otherwise ``"verify"`` (however short the remainder).
+    :rtype: str
+    """
+    if (state.get("quote_check") or {}).get("answer_too_short"):
+        return "finalize"
+    return "verify"
+
+
+def route_after_repair(state: Dict[str, Any]) -> str:
+    """Choose the graph edge after a targeted repair.
+
+    A repair that changed nothing (or had nothing it could anchor) would only
+    earn the same verdict again, and a deterministic repair (verified keeps
+    and offset removals, no model text) left nothing new to verify, so both
+    end the loop.
+
+    :param state: Pipeline state after ``repair_answer``.
+    :returns: ``"finalize"`` for a no-op or deterministic repair, otherwise
+        ``"check"`` (the repaired draft goes back through the quote check).
+    :rtype: str
+    """
+    if state.get("repair_noop") or state.get("repair_deterministic"):
+        return "finalize"
+    return "check"
+
+
+def build_repair_prompt(
+    paragraphs: List[str],
+    claims_by_paragraph: Dict[int, List[Dict[str, Any]]],
+    protected_quotes: List[str],
+    sources_text: str,
+    repair_number: int,
+) -> str:
+    """Build the targeted-repair prompt: numbered claims, each fixed or kept.
+
+    The numbered evidence comes first and the task after it refers to it only
+    by name, so the evidence could later move into a continuation of the
+    synthesis conversation (LM Studio reuses the KV prefix of a follow-up
+    turn) with this task as the follow-up message.
+
+    :param paragraphs: The draft split on blank lines.
+    :param claims_by_paragraph: Paragraph index mapped to its rejected
+        claims, each with ``claim_id``, ``sentence``, ``type``, ``text`` and
+        ``reason``.
+    :param protected_quotes: Verified quotations that must stay verbatim.
+    :param sources_text: The numbered evidence block.
+    :param repair_number: Number of this repair round (1-based).
+    :returns: The user message for the repair call.
+    :rtype: str
+    """
+    sections: List[str] = []
+    for index in sorted(claims_by_paragraph):
+        claims = "\n".join(
+            f"CLAIM {claim['claim_id']} (paragraph {index}):\n"
+            f"  Sentence: {claim['sentence']}\n"
+            f"  Rejected claim: {str(claim.get('text') or '')[:200]}\n"
+            f"  Reason: {str(claim.get('reason') or 'Not supported')[:200]}"
+            for claim in claims_by_paragraph[index]
+        )
+        sections.append(f"PARAGRAPH {index}:\n{paragraphs[index]}\n\n{claims}")
+    protected = "\n".join(f'- "{quote}"' for quote in protected_quotes) if protected_quotes else "None"
+    has_deterministic = any(
+        claim.get("type") in DETERMINISTIC_CLAIM_TYPES
+        for claims in claims_by_paragraph.values()
+        for claim in claims
+    )
+    deterministic_note = (
+        "\nA quotation or shelf-mark claim cannot be kept: fix or delete it." if has_deterministic else ""
+    )
+    paragraph_sections = "\n\n".join(sections)
+    return f"""NUMBERED EVIDENCE:
+{sources_text}
+
+You are a conservative copy editor. Revise ONLY the paragraphs below from a scholarly
+answer; every other paragraph of the answer is verified and will be kept unchanged
+automatically. This is targeted repair {repair_number} of {MAX_VERIFICATION_REPAIR_ATTEMPTS}.
+
+Verification rejected each numbered CLAIM below. For every claim do exactly one of:
+- Fix it: delete or correct only the offending sentence or clause in its paragraph's
+  revised_text; a correction must be directly supported by a numbered source.
+- Keep it: only if a numbered source really supports the sentence as written, leave the
+  sentence unchanged and add a keeps entry with its claim_id, the source_number and a
+  supporting_quote of at least 3 words copied verbatim from that source's quoteable text,
+  as one continuous passage (no ellipses or brackets).
+Never return a flagged sentence unchanged without a keep: it would be deleted.{deterministic_note}
+
+In every revised_text:
+- Keep every other sentence of the paragraph verbatim.
+- Do not add new factual claims, quotations, shelf marks, or citations.
+- If nothing in a paragraph can be salvaged, return an empty revised_text to delete it.
+- Keep transitions natural: if removing a sentence breaks the flow, you may minimally adjust
+  the adjacent connective wording without changing any factual content.
+
+These verified quotations must remain verbatim wherever they occur:
+{protected}
+
+{paragraph_sections}
+
+Return revisions for every listed paragraph index, and keeps for the claims you keep (an
+empty list if none)."""
+
+
+def verify_repair_keeps(
+    keeps: Any,
+    keepable_claim_ids: Set[int],
+    quote_haystacks: List[Tuple[int, Tuple[str, ...]]],
+) -> Tuple[Dict[int, Tuple[int, str]], int]:
+    """Check the supporting quote of every KEEP the repair model returned.
+
+    A keep counts only when its quote is one contiguous passage of at least
+    three words that occurs in a bibliography source (any source; the number
+    the model gave is not trusted; see ``find_supporting_quote_source``). Malformed entries, unknown claim ids and keeps for
+    deterministic claims are ignored.
+
+    :param keeps: The reply's ``keeps`` value, as parsed.
+    :param keepable_claim_ids: Ids of the model-judged claims in the prompt.
+    :param quote_haystacks: Output of ``build_quote_haystacks`` for this
+        turn's sources.
+    :returns: Claim id mapped to the verifying source number and the quote,
+        for each claim with a verified keep; and the number of claims that
+        had keeps but none verified.
+    :rtype: Tuple[Dict[int, Tuple[int, str]], int]
+    """
+    verified: Dict[int, Tuple[int, str]] = {}
+    attempted: Set[int] = set()
+    for keep in keeps if isinstance(keeps, list) else []:
+        claim_id = keep.get("claim_id") if isinstance(keep, dict) else None
+        if (
+            not isinstance(claim_id, int)
+            or isinstance(claim_id, bool)
+            or claim_id not in keepable_claim_ids
+            or claim_id in verified
+        ):
+            continue
+        attempted.add(claim_id)
+        quote = str(keep.get("supporting_quote") or "")
+        source_number = find_supporting_quote_source(quote, quote_haystacks)
+        if source_number is not None:
+            verified[claim_id] = (source_number, quote)
+    return verified, len(attempted - set(verified))
+
+
+def remove_sentences_by_offset(
+    paragraphs: List[str],
+    removals: List[Tuple[int, str]],
+) -> Tuple[str, Dict[int, List[int]]]:
+    """Join the paragraphs and delete exact sentences by character offset.
+
+    Never a fuzzy lookup: each sentence is located verbatim inside its own
+    paragraph and removed with ``quote_check.delete_sentences_with_gaps``.
+
+    :param paragraphs: Paragraph texts; blank ones are dropped from the join.
+    :param removals: ``(paragraph index, sentence)`` pairs; each sentence must
+        occur verbatim in its (non-blank) paragraph.
+    :returns: The joined draft without those sentences, and the gap offsets
+        per paragraph of the new draft (see ``delete_sentences_with_gaps``).
+    :rtype: Tuple[str, Dict[int, List[int]]]
+    """
+    draft = ""
+    starts: Dict[int, int] = {}
+    for index, paragraph in enumerate(paragraphs):
+        if not paragraph.strip():
+            continue
+        if draft:
+            draft += "\n\n"
+        starts[index] = len(draft)
+        draft += paragraph
+    spans = []
+    for index, sentence in removals:
+        start = starts[index] + paragraphs[index].index(sentence)
+        spans.append((start, start + len(sentence)))
+    return delete_sentences_with_gaps(draft, spans)
+
+
+def is_echoed_paragraph(revised: str, original: str) -> bool:
+    """Return whether a repair reply repeats a paragraph unchanged.
+
+    Whitespace, Unicode composition and typography (curly or straight quotes
+    and apostrophes, dashes) are ignored, so a reply that only retypes the
+    paragraph still counts as unchanged.
+
+    :param revised: The model's revised_text for the paragraph.
+    :param original: The paragraph before repair.
+    :returns: ``True`` when the reply changes no words.
+    :rtype: bool
+    """
+    revised_words, original_words = (
+        unicodedata.normalize("NFC", text).translate(_ECHO_TYPOGRAPHY).split() for text in (revised, original)
+    )
+    return revised_words == original_words
+
+
+def locate_kept_sentence(sentence: str, claim_text: str, draft: str) -> Optional[str]:
+    """Find a sentence kept by a verified KEEP in the repaired draft.
+
+    After deleting the sentence before it, the model may put a short
+    connective in front of the kept one ("Still, in Fustat ..."), which the
+    repair prompt allows. A prefix holding a digit or a negation ("In 1169,",
+    "Never") adds a claim, and any other change to its words means it is
+    gone; either way the sentence is no longer the one that was kept.
+
+    :param sentence: The kept sentence as it stood before the repair.
+    :param claim_text: The kept claim's text, used to re-locate the sentence.
+    :param draft: The repaired draft.
+    :returns: The sentence as it now appears, or ``None`` when it was
+        rewritten or removed.
+    :rtype: Optional[str]
+    """
+    if sentence in draft:
+        return sentence
+    located = locate_claim_sentence(claim_text, draft)
+    if located is None:
+        return None
+    original_words = normalize_for_quote_match(sentence).split()
+    located_words = normalize_for_quote_match(located).split()
+    added = len(located_words) - len(original_words)
+    prefix = located_words[:added]
+    if (
+        0 < added <= KEPT_SENTENCE_MAX_CONNECTIVE_WORDS
+        and located_words[added:] == original_words
+        and not any(any(char.isdigit() for char in word) or word in _KEPT_PREFIX_NEGATIONS for word in prefix)
+    ):
+        return located
+    return None
+
+
+def quote_check_metrics(quote_check: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Flatten ``state["quote_check"]`` into the metrics block.
+
+    Only the mode, the counts and the outcome fields are reported, never the
+    verified-claim or unverified-span lists. Missing fields get neutral
+    defaults, so a request whose quote check never ran (``{}``: no draft, no
+    sources) or ran in ``repair`` mode (``{"mode": "repair"}``) still reports
+    every key. The fields are request-level: counts describe the synthesized
+    draft plus any unverifiable items a repair added, ``sentences_deleted``
+    totals every quote check, and ``smoothing`` is the status of the last
+    check that deleted something (see ``_check_quotes_node``).
+
+    :param quote_check: The state's ``quote_check`` dictionary, or ``None``.
+    :returns: ``mode`` (``"delete"``, ``"repair"``, or ``None`` when the
+        check never ran), one integer per count in
+        ``quote_check.QUOTE_CHECK_COUNT_KEYS``, ``sentences_deleted``,
+        ``smoothing`` (``"applied"``, ``"rejected:<reason>"``, ``"skipped"``
+        or ``"disabled"``; ``"skipped"`` when absent) and ``answer_too_short``.
+    :rtype: Dict[str, Any]
+    """
+    quote_check = quote_check or {}
+    counts = quote_check.get("counts") or {}
+    metrics: Dict[str, Any] = {"mode": quote_check.get("mode")}
+    metrics.update({key: int(counts.get(key) or 0) for key in QUOTE_CHECK_COUNT_KEYS})
+    metrics["sentences_deleted"] = int(quote_check.get("sentences_deleted") or 0)
+    metrics["smoothing"] = str(quote_check.get("smoothing") or "skipped")
+    metrics["answer_too_short"] = bool(quote_check.get("answer_too_short"))
+    return metrics
+
+
+def stream_backstop_applies(accumulated: Dict[str, Any], failed_stage: Optional[str]) -> bool:
+    """Decide whether a late stream failure can still return the drafted answer.
+
+    :param accumulated: State accumulated from the completed node updates.
+    :param failed_stage: The graph node that raised (the request metrics'
+        ``active_stage``), or ``None`` when the failure was outside a node.
+    :returns: ``True`` when a non-empty draft exists and the failing node is
+        not ``finalize_response`` (re-running the finalizer would only raise
+        again).
+    :rtype: bool
+    """
+    has_draft = bool(str(accumulated.get("draft_answer") or "").strip())
+    return has_draft and failed_stage != "finalize_response"
+
+
+def quote_removal_note(answer: str, question: str = "") -> str:
+    """Return the closing note announcing removed quotations.
+
+    :param answer: The answer the note will close.
+    :param question: The user's question. It counts too, since a short Hebrew
+        answer can be mostly Latin-script citation.
+    :returns: One italic markdown line, in Hebrew when most of the letters of
+        the answer or of the question are Hebrew, otherwise in English.
+    :rtype: str
+    """
+    if hebrew_char_ratio(strip_flag_markers(answer)) > 0.5 or hebrew_char_ratio(question) > 0.5:
+        return QUOTE_REMOVAL_NOTE_HE
+    return QUOTE_REMOVAL_NOTE_EN
+
+
+def verified_draft_quotes(
+    draft: str,
+    sources: List[Dict[str, Any]],
+    quote_failure_mode: str,
+) -> List[tuple[str, int]]:
+    """List the draft's quotations that a source verifies, with that source.
+
+    :param draft: Draft answer text.
+    :param sources: Uniform verification source dictionaries.
+    :param quote_failure_mode: ``"delete"`` uses the deterministic quote
+        check's extractor and matcher; ``"repair"`` uses the verifier's legacy
+        ``extract_direct_quotes`` and ``find_quote_source``.
+    :returns: ``(quote, source_number)`` pairs in draft order.
+    :rtype: List[tuple[str, int]]
+    """
+    if quote_failure_mode != "delete":
+        located = [(quote, find_quote_source(quote, sources)) for quote in extract_direct_quotes(draft)]
+        return [(quote, number) for quote, number in located if number is not None]
+    haystacks = build_quote_haystacks(sources)
+    verified: List[tuple[str, int]] = []
+    for _start, _end, body in extract_quotations(draft):
+        number = find_quote_source_number(body, haystacks)
+        if number is not None:
+            verified.append((body.strip(), number))
+    return verified
 
 
 def collect_supported_evidence_units(state: AgenticRAGState) -> List[Dict[str, Any]]:
@@ -862,6 +1443,30 @@ def build_verification_sources(
     return sources
 
 
+VERIFICATION_UNAVAILABLE_REASON = (
+    "The verification model was unavailable; this answer could not be double-checked."
+)
+# error_type of a streamed answer kept by the backstop after a pipeline stage
+# failed once the draft existed (success is False, the answer is still shown).
+STREAM_BACKSTOP_ERROR_TYPE = "VERIFICATION_INCOMPLETE"
+
+
+def build_verification_unavailable_flag() -> Dict[str, str]:
+    """Build the soft flag shown when the verifier could not run at all.
+
+    Same shape as the verifier's parse-error flag, so the UI shows its
+    "could not be double-checked" banner for the kept draft.
+
+    :returns: A fresh ``verification_error`` soft-flag dictionary.
+    :rtype: Dict[str, str]
+    """
+    return {
+        "type": "verification_error",
+        "text": "Automatic claim verification did not complete for this answer",
+        "reason": VERIFICATION_UNAVAILABLE_REASON,
+    }
+
+
 def _normalize_verification_text(text: str) -> str:
     """Normalize Unicode, punctuation, and whitespace for evidence matching.
 
@@ -955,45 +1560,6 @@ def find_quote_source(quote: str, sources: List[Dict[str, Any]]) -> Optional[int
 FLAG_MARKER_OPEN_TEMPLATE = "⟦flag:{flag_id}⟧"
 FLAG_MARKER_CLOSE = "⟦/flag⟧"
 FLAG_MARKER_REGEX = re.compile(r"⟦flag:\d+⟧|⟦/flag⟧")
-
-_SENTENCE_BOUNDARY_REGEX = re.compile(r"(?<=[.!?])\s+(?=[\"“(\[]?[A-Z0-9א-ת])")
-
-# Citation and honorific abbreviations whose period does not end a sentence.
-# Without these, "Levin, p. 45" splits after "p.", so a flagged claim gets
-# wrapped mid-citation.
-_ABBREVIATION_REGEX = re.compile(
-    r"\b(?:pp|p|vol|vols|no|nos|ed|eds|trans|cf|ch|chap|fig|figs|ff|n|esp|et al|e\.g|i\.e"
-    r"|etc|st|mt|mr|mrs|ms|dr|prof|fol|fols|ms|mss|r|v)\.\s",
-    flags=re.IGNORECASE,
-)
-_ABBREVIATION_SENTINEL = "\x00"
-
-
-def split_sentences(paragraph: str) -> List[str]:
-    """Split a paragraph into sentences with a conservative boundary rule.
-
-    Abbreviation periods are masked before splitting so that citations such as
-    "Levin, p. 45" stay intact; the returned sentences are verbatim substrings
-    of the input, which callers rely on for locating and wrapping spans.
-
-    :param paragraph: Single paragraph of answer text (no blank lines).
-    :returns: Sentences in order; the original text is recoverable modulo
-        inter-sentence whitespace.
-    :rtype: List[str]
-    """
-    stripped = paragraph.strip()
-    if not stripped:
-        return []
-    masked = _ABBREVIATION_REGEX.sub(
-        lambda match: match.group(0).replace(".", _ABBREVIATION_SENTINEL),
-        stripped,
-    )
-    return [
-        sentence.replace(_ABBREVIATION_SENTINEL, ".")
-        for sentence in _SENTENCE_BOUNDARY_REGEX.split(masked)
-        if sentence.strip()
-    ]
-
 
 def locate_claim_sentence(claim_text: str, answer_text: str) -> Optional[str]:
     """Find the answer sentence that most plausibly expresses a verifier claim.
@@ -1161,53 +1727,6 @@ def filter_manuscript_shelfmarks(candidates: Any) -> List[str]:
         if text and detect_shelfmarks(text) and text not in kept:
             kept.append(text)
     return kept
-
-
-def shelfmarks_equivalent(first: str, second: str) -> bool:
-    """Return whether two shelf marks normalize to the same canonical id.
-
-    Used to gate document linking: a fuzzy search hit that is merely *near* a
-    cited shelf mark (T-S H3.101 for T-S H3.111) must never be linked, since a
-    wrong clickable citation is worse than no link.
-
-    An institution prefix is the one tolerated difference: "Rylands Genizah
-    Fragment 1" and "Manchester: Rylands Genizah Fragment 1" are the same
-    fragment, so the shorter canonical may match as a whole-token suffix of
-    the longer one. Numeric tails must always match exactly.
-
-    :param first: First shelf mark string.
-    :param second: Second shelf mark string.
-    :returns: ``True`` when both canonicalize identically, or differ only by
-        a leading institution prefix.
-    :rtype: bool
-    """
-    canonical_first = ShelfmarkNormalizer.to_canonical_id(first or "").lower()
-    canonical_second = ShelfmarkNormalizer.to_canonical_id(second or "").lower()
-    if not canonical_first or not canonical_second:
-        return False
-    if canonical_first == canonical_second:
-        return True
-    shorter, longer = sorted((canonical_first, canonical_second), key=len)
-    return len(shorter) >= 3 and longer.endswith("_" + shorter)
-
-
-def find_shelfmark_source(shelf_mark: str, sources: List[Dict[str, Any]]) -> Optional[int]:
-    """Find a source containing an equivalent detected shelf mark.
-
-    :param shelf_mark: Shelf mark extracted from the draft answer.
-    :param sources: Uniform verification source dictionaries.
-    :returns: Matching source number, or ``None`` when unsupported.
-    :rtype: Optional[int]
-    """
-    target = ShelfmarkNormalizer.to_canonical_id(shelf_mark).lower()
-    for source in sources:
-        evidence = str(source.get("evidence_text") or "")
-        if target and target in evidence.lower():
-            return int(source["source_number"])
-        candidates = detect_shelfmarks(evidence)
-        if any(ShelfmarkNormalizer.to_canonical_id(candidate).lower() == target for candidate in candidates):
-            return int(source["source_number"])
-    return None
 
 
 # ============================================================================
@@ -1526,9 +2045,17 @@ def search_query(state: Dict[str, Any]) -> str:
 class AgenticRAGService:
     """LangGraph-based agentic RAG with scholarly synthesis."""
 
-    def __init__(self):
+    def __init__(self) -> None:
+        """Read model and pipeline settings from the environment and build the graph.
+
+        :returns: Nothing.
+        :rtype: None
+        """
         self.llm_studio_base_url = os.getenv("LLM_STUDIO_URL", "http://127.0.0.1:1234")
-        self.router_model = os.getenv("ROUTER_MODEL", "qwen/qwen3-4b-2507")
+        # ROUTER_MODEL_OVERRIDE is how compose hands over the root .env's
+        # ROUTER_MODEL: passing ROUTER_MODEL itself would blank the value set
+        # in src/backend/.env (compose `environment` beats every env_file).
+        self.router_model = os.getenv("ROUTER_MODEL_OVERRIDE") or os.getenv("ROUTER_MODEL", "qwen/qwen3-4b-2507")
         self.synthesis_model = os.getenv("SYNTHESIS_MODEL", "c4ai-command-r-v01")
         self.verification_model = os.getenv("VERIFICATION_MODEL", "qwen/qwen3-4b-2507")
         # Optional thinking budget hint for the synthesis/verification model
@@ -1541,31 +2068,159 @@ class AgenticRAGService:
         # Per-request timeout must cover a cold JIT model load, which can take
         # minutes for a large model; 120s was a recurring cause of failures.
         self.request_timeout_seconds = float(os.getenv("LM_STUDIO_REQUEST_TIMEOUT", "300"))
-        # (timestamp, loaded model ids) — LM Studio's resident set changes
-        # outside this app (training jobs, manual ejects, idle unloads).
-        self._loaded_models_cache: tuple[float, List[str]] = (0.0, [])
+        # Whether a request may JIT-load a configured model that is not
+        # resident. An in-request load holds the gateway slot for minutes and
+        # can evict the pinned models, so production should set this to 0.
+        self.allow_jit_load = os.getenv("LM_STUDIO_ALLOW_JIT_LOAD", "1").strip().lower() in {
+            "1", "true", "yes",
+        }
+        # "delete" (default): unverifiable quotations and shelf marks are
+        # removed with their sentence before the claim verifier runs.
+        # "repair": the rollback to the verifier hard gate and repair rounds.
+        self.quote_failure_mode = resolve_quote_failure_mode(os.getenv("QUOTE_FAILURE_MODE"))
+        # One guarded rewrite of the transitions a quote deletion leaves.
+        # Unset = the verification model (pinned, so no JIT load); "" disables
+        # it; a 4B or the router model is always refused.
+        self.quote_smoothing_model = resolve_quote_smoothing_model(
+            os.getenv("QUOTE_SMOOTHING_MODEL"), self.verification_model, self.router_model
+        )
+        self.quote_smoothing_reasoning_effort = os.getenv(
+            "QUOTE_SMOOTHING_REASONING_EFFORT", DEFAULT_QUOTE_SMOOTHING_REASONING_EFFORT
+        ).strip().lower()
+        # Base URL -> (timestamp, loaded model ids) — LM Studio's resident set
+        # changes outside this app (training jobs, manual ejects, idle unloads).
+        self._loaded_models_cache: Dict[str, tuple[float, List[str]]] = {}
+
+        # Router-model calls (route, retry, resolver, rewrite, Hebrew variant,
+        # re-plan) can go to their own LM Studio. Every setting defaults to
+        # today's behaviour; an empty value (a blank compose passthrough)
+        # counts as unset. Calls are routed by role, never by model id: the
+        # router and verification models share a default id.
+        self.router_url_configured = bool((os.getenv("ROUTER_LLM_URL") or "").strip())
+        self.router_base_url = (
+            os.getenv("ROUTER_LLM_URL").strip().rstrip("/")
+            if self.router_url_configured else self.llm_studio_base_url
+        )
+        self.router_reasoning_effort = (os.getenv("ROUTER_REASONING_EFFORT") or "").strip().lower()
+        self.router_connect_timeout = float(os.getenv("ROUTER_CONNECT_TIMEOUT") or self.request_timeout_seconds)
+        self.router_request_timeout = float(os.getenv("ROUTER_REQUEST_TIMEOUT") or self.request_timeout_seconds)
+        # 0 omits ttl: the router is pinned on its host.
+        self.router_model_ttl = int(os.getenv("ROUTER_MODEL_TTL") or self.model_ttl_seconds)
+        self.router_fallback = (os.getenv("ROUTER_FALLBACK") or "none").strip().lower()
+        if self.router_fallback not in ROUTER_FALLBACK_MODES:
+            logger.warning("Unknown ROUTER_FALLBACK=%r; using 'none'", self.router_fallback)
+            self.router_fallback = "none"
+        # A separate router host gets its own lane, so router calls do not
+        # queue behind 27B calls on the Studio's semaphore.
+        self._router_gateway: Optional[LMStudioGateway] = None
+        if self.router_base_url.rstrip("/") != self.llm_studio_base_url.rstrip("/"):
+            self._router_gateway = LMStudioGateway(int(os.getenv("ROUTER_MAX_CONCURRENCY") or 2))
 
         self.graph = self._build_graph()
 
-    async def _loaded_model_ids(self, force_refresh: bool = False) -> List[str]:
-        """List model ids LM Studio currently holds in memory.
+    def _gateway(self, router: bool) -> LMStudioGateway:
+        """The concurrency lane a call waits in.
 
-        Cached briefly: this is consulted before every model call, but the set
-        only changes when a model is loaded, evicted, or unloaded.
+        :param router: Whether this is a router-model call.
+        :returns: The router host's own lane when it has one, else the shared one.
+        :rtype: LMStudioGateway
+        """
+        if router and self._router_gateway is not None:
+            return self._router_gateway
+        return lm_studio_gateway
+
+    def _http_timeout(self, router: bool) -> httpx.Timeout | float:
+        """HTTP timeout of one chat completion.
+
+        :param router: Whether this is a router-model call.
+        :returns: The router's read/connect timeouts, else today's single value.
+        :rtype: httpx.Timeout | float
+        """
+        if router:
+            return httpx.Timeout(self.router_request_timeout, connect=self.router_connect_timeout)
+        return self.request_timeout_seconds
+
+    def _model_ttl(self, router: bool) -> int:
+        """Idle TTL sent with a request; 0 means none is sent.
+
+        :param router: Whether this is a router-model call.
+        :returns: ``ROUTER_MODEL_TTL`` for router calls, else ``LM_STUDIO_MODEL_TTL``.
+        :rtype: int
+        """
+        return self.router_model_ttl if router else self.model_ttl_seconds
+
+    @staticmethod
+    def _unavailable(router: bool, reason: str) -> ModelUnavailableError:
+        """The capacity error a failed call raises.
+
+        :param router: Whether this is a router-model call.
+        :param reason: Failure name recorded by the spine fallback.
+        :returns: A :class:`RouterHostError` for router calls, else a plain
+            :class:`ModelUnavailableError`; both carry the same message.
+        :rtype: ModelUnavailableError
+        """
+        return RouterHostError(reason) if router else ModelUnavailableError(LOCAL_MODEL_CAPACITY_MESSAGE)
+
+    def _spine_fallback_reason(self, exc: BaseException) -> Optional[str]:
+        """The failure name when ``ROUTER_FALLBACK=spine`` absorbs ``exc``.
+
+        :param exc: Exception from a router-model call.
+        :returns: The :func:`router_failure_reason`, or ``None`` when the
+            fallback is off or the failure is not a router-host failure.
+        :rtype: Optional[str]
+        """
+        return router_failure_reason(exc) if self.router_fallback == "spine" else None
+
+    @staticmethod
+    def _record_router_fallback(state: Optional[AgenticRAGState], reason: str, fallback: str) -> None:
+        """Log and record a router-host failure the spine fallback absorbed.
+
+        :param state: Current RAG state; its ``processing_steps`` get a
+            ``router_fallback: <reason>`` step and ``router_fallback`` keeps the
+            turn's first reason (``None``: log only).
+        :param reason: ``host_connect`` | ``host_timeout`` | ``host_http_error``
+            | ``model_unavailable``.
+        :param fallback: What the turn does instead.
+        """
+        logger.warning("Router call failed on the router host (%s); %s", reason, fallback)
+        if state is None:
+            return
+        state.setdefault("processing_steps", []).append(f"router_fallback: {reason} ({fallback})")
+        if not state.get("router_fallback"):
+            state["router_fallback"] = reason
+
+    async def _loaded_model_ids(
+        self,
+        force_refresh: bool = False,
+        base_url: Optional[str] = None,
+        raise_errors: bool = False,
+    ) -> List[str]:
+        """List model ids an LM Studio host currently holds in memory.
+
+        Cached briefly per host: this is consulted before every model call,
+        but the set only changes when a model is loaded, evicted, or unloaded.
 
         :param force_refresh: Bypass the cache (used after a stale-state error).
-        :returns: Loaded model identifiers, or an empty list if unknown.
+        :param base_url: Host to ask; ``None`` is the Studio (``LLM_STUDIO_URL``).
+        :param raise_errors: Raise when the list cannot be read instead of
+            returning the last known list (the router host uses this, so a
+            down host is reported as such rather than as an unloaded model).
+        :returns: Loaded model identifiers, or the last known list (possibly
+            empty) when the read failed and ``raise_errors`` is off.
         :rtype: List[str]
         """
+        base_url = base_url or self.llm_studio_base_url
         now = time.monotonic()
-        cached_at, cached_ids = self._loaded_models_cache
+        cached_at, cached_ids = self._loaded_models_cache.get(base_url, (0.0, []))
         if not force_refresh and now - cached_at < 10.0:
             return cached_ids
 
-        import httpx
+        timeout: httpx.Timeout | float = 8.0
+        if base_url != self.llm_studio_base_url:
+            timeout = httpx.Timeout(8.0, connect=min(8.0, self.router_connect_timeout))
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                response = await client.get(f"{self.llm_studio_base_url}/api/v0/models")
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.get(f"{base_url}/api/v0/models")
                 response.raise_for_status()
                 ids = [
                     entry["id"]
@@ -1573,12 +2228,14 @@ class AgenticRAGService:
                     if entry.get("id") and entry.get("state") == "loaded"
                 ]
         except Exception as exc:
+            if raise_errors:
+                raise
             logger.warning("Could not read LM Studio loaded-model list: %s", exc)
             return cached_ids
-        self._loaded_models_cache = (now, ids)
+        self._loaded_models_cache[base_url] = (now, ids)
         return ids
 
-    async def resolve_model(self, configured_model: str, force_refresh: bool = False) -> str:
+    async def resolve_model(self, configured_model: str, force_refresh: bool = False, router: bool = False) -> str:
         """Map a configured model id onto one LM Studio can actually serve.
 
         This machine also runs training jobs, so models get evicted, reloaded,
@@ -1588,16 +2245,27 @@ class AgenticRAGService:
         resident under an instance id.
 
         Resolution order: the exact id, then another instance of the same
-        model, then explicit JIT loading of the configured model. It never
-        substitutes a different model because doing so makes behavior
-        unpredictable and can expose models not approved for that role.
+        model, then explicit JIT loading of the configured model (only when
+        ``LM_STUDIO_ALLOW_JIT_LOAD`` is on). It never substitutes a different
+        model because doing so makes behavior unpredictable and can expose
+        models not approved for that role.
+
+        A router-model call with ``ROUTER_LLM_URL`` set resolves against the
+        router host instead, and never JIT-loads (see
+        :meth:`_resolve_on_router_host`).
 
         :param configured_model: Model id from configuration or a request.
         :param force_refresh: Re-read LM Studio state before resolving.
+        :param router: Whether this is a router-model call.
         :returns: A model id believed to be servable right now.
         :rtype: str
-        :raises ModelUnavailableError: If the configured model cannot be loaded.
+        :raises ModelUnavailableError: If the configured model is not resident
+            and JIT loading is disabled, or if loading it fails
+            (:class:`RouterHostError` for a router-model call).
         """
+        if router and self.router_url_configured:
+            return await self._resolve_on_router_host(configured_model, force_refresh)
+
         loaded = await self._loaded_model_ids(force_refresh=force_refresh)
         if configured_model in loaded:
             return configured_model
@@ -1611,16 +2279,57 @@ class AgenticRAGService:
             )
             return instances[0]
 
+        if not self.allow_jit_load:
+            reason = (
+                f"Model {configured_model!r} is not loaded in LM Studio and "
+                "LM_STUDIO_ALLOW_JIT_LOAD=0 forbids loading it inside a request"
+            )
+            logger.warning("%s", reason)
+            # The message is shown to users (app.py renders str(exc)), so it
+            # stays the generic capacity notice; the cause names the model.
+            raise self._unavailable(router, "model_unavailable") from RuntimeError(reason)
+
         try:
             await self.load_model(configured_model)
-            self._loaded_models_cache = (0.0, [])
+            self._loaded_models_cache.pop(self.llm_studio_base_url, None)
             return configured_model
         except Exception as exc:
             logger.warning(
                 "JIT load of configured model %r failed (%s); refusing cross-model fallback",
                 configured_model, exc,
             )
-            raise ModelUnavailableError(LOCAL_MODEL_CAPACITY_MESSAGE) from exc
+            raise self._unavailable(router, "model_unavailable") from exc
+
+    async def _resolve_on_router_host(self, configured_model: str, force_refresh: bool) -> str:
+        """Resolve the router model against the router host (``ROUTER_LLM_URL``).
+
+        Same exact-id-then-instance rule as :meth:`resolve_model`, but nothing
+        is ever JIT-loaded: the router is pinned on its host, and loading it on
+        the Studio would evict the pinned 27B.
+
+        :param configured_model: The router model id.
+        :param force_refresh: Re-read the host's model list.
+        :returns: The resident id serving the router model.
+        :rtype: str
+        :raises RouterHostError: When the host's model list cannot be read, or
+            the model is not resident there.
+        """
+        try:
+            loaded = await self._loaded_model_ids(
+                force_refresh=force_refresh, base_url=self.router_base_url, raise_errors=True,
+            )
+        except Exception as exc:
+            logger.warning("Could not read the router host's model list: %r", exc)
+            raise RouterHostError(router_failure_reason(exc) or "host_http_error") from exc
+        serving = serving_instance(configured_model, loaded)
+        if serving is None:
+            reason = (
+                f"Router model {configured_model!r} is not loaded on the router host; "
+                "with ROUTER_LLM_URL set it is never JIT-loaded"
+            )
+            logger.warning("%s", reason)
+            raise RouterHostError("model_unavailable") from RuntimeError(reason)
+        return serving
 
     async def is_model_allowed(self, model_id: str) -> bool:
         """Check whether a model id is one LM Studio actually has downloaded.
@@ -1648,7 +2357,10 @@ class AgenticRAGService:
         """Wrap a graph node to accumulate its wall time and call count in state.
 
         Also marks the node as the current stage so LLM calls made inside it
-        are attributed to it in the request metrics.
+        are attributed to it in the request metrics, and records it as the
+        request's ``active_stage`` while it runs. ``active_stage`` is cleared
+        when the node returns normally, so after an exception it names the
+        node that raised (the stream backstop reads it).
 
         :param name: Graph node name.
         :param node: The node coroutine function.
@@ -1657,9 +2369,15 @@ class AgenticRAGService:
         """
         async def timed(state: AgenticRAGState) -> AgenticRAGState:
             stage_token = _CURRENT_STAGE.set(name)
+            sink = _REQUEST_METRICS.get()
+            if sink is not None:
+                sink["active_stage"] = name
             started = time.monotonic()
             try:
-                return await node(state)
+                result = await node(state)
+                if sink is not None:
+                    sink["active_stage"] = None
+                return result
             finally:
                 _CURRENT_STAGE.reset(stage_token)
                 elapsed = time.monotonic() - started
@@ -1682,22 +2400,37 @@ class AgenticRAGService:
         :param state: Final pipeline state.
         :param started_at: ``time.monotonic()`` when the request began.
         :param request_metrics: Sink populated by ``record_llm_call`` during the run.
-        :returns: Metrics dictionary (see ``AgenticRAGResponse.metrics``).
+        :returns: Metrics dictionary (see ``AgenticRAGResponse.metrics``). Each
+            ``llm_by_stage`` bucket sums calls, seconds and tokens, and carries
+            ``finish_reasons``: a ``{finish_reason: count}`` dict over the calls
+            that reported one (calls without a finish reason are not counted).
+            ``quote_check`` is the flattened quote-check outcome (see
+            :func:`quote_check_metrics`), ``noop_repair`` whether a repair
+            changed nothing, ``repair`` the request totals of the KEEP
+            protocol (``keeps_verified``, ``keeps_rejected``,
+            ``forced_removals``) and whether the last repair was
+            ``deterministic``, and ``verification_unavailable`` whether the
+            answer could not be double-checked by the verification model.
         :rtype: Dict[str, Any]
         """
+        repair_counts = state.get("repair_counts") or {}
         stage_calls = dict(state.get("stage_calls") or {})
         llm_calls = list((request_metrics or {}).get("llm_calls") or [])
         by_stage: Dict[str, Dict[str, Any]] = {}
         for call in llm_calls:
             bucket = by_stage.setdefault(call["stage"] or "unattributed", {
                 "calls": 0, "seconds": 0.0, "prompt_tokens": 0, "completion_tokens": 0,
-                "reasoning_tokens": 0,
+                "reasoning_tokens": 0, "finish_reasons": {},
             })
             bucket["calls"] += 1
             bucket["seconds"] = round(bucket["seconds"] + (call.get("seconds") or 0.0), 3)
             bucket["prompt_tokens"] += call.get("prompt_tokens") or 0
             bucket["completion_tokens"] += call.get("completion_tokens") or 0
             bucket["reasoning_tokens"] += call.get("reasoning_tokens") or 0
+            finish_reason = call.get("finish_reason")
+            if finish_reason:
+                reasons = bucket["finish_reasons"]
+                reasons[finish_reason] = reasons.get(finish_reason, 0) + 1
         return {
             "total_seconds": round(time.monotonic() - started_at, 3),
             "synthesis_model": state.get("synthesis_model_override") or self.synthesis_model,
@@ -1707,13 +2440,33 @@ class AgenticRAGService:
             "stage_calls": stage_calls,
             "verification_cycles": stage_calls.get("verify_claims", 0),
             "repair_attempts": stage_calls.get("repair_answer", 0),
+            "quote_check": quote_check_metrics(state.get("quote_check")),
+            "noop_repair": bool(state.get("repair_noop")),
+            "repair": {
+                **{key: int(repair_counts.get(key) or 0) for key in REPAIR_COUNT_KEYS},
+                "deterministic": bool(state.get("repair_deterministic")),
+            },
+            "verification_unavailable": bool(state.get("verification_unavailable")),
             "retry_count": state.get("retry_count", 0),
             "llm_calls": llm_calls,
             "llm_by_stage": by_stage,
+            # Only present when a spine fallback happened, so a response
+            # without one is unchanged.
+            **({"router_fallback": state["router_fallback"]} if state.get("router_fallback") else {}),
         }
 
     def _build_graph(self) -> StateGraph:
-        """Build the LangGraph workflow"""
+        """Build the LangGraph workflow.
+
+        synthesize_answer → check_quotes → verify_claims, with check_quotes
+        going straight to finalize_response when quote deletion left too
+        little to present; a failed verification goes to repair_answer, whose
+        output goes back through check_quotes unless the repair was a no-op or
+        deterministic (see :func:`route_after_repair`).
+
+        :returns: The compiled graph.
+        :rtype: StateGraph
+        """
         workflow = StateGraph(AgenticRAGState)
 
         for name, node in [
@@ -1722,6 +2475,7 @@ class AgenticRAGService:
             ("execute_searches", self._execute_searches_node),
             ("link_primary_secondary", self._link_primary_secondary_node),
             ("synthesize_answer", self._synthesize_answer_node),
+            ("check_quotes", self._check_quotes_node),
             ("repair_answer", self._repair_answer_node),
             ("verify_claims", self._verify_claims_node),
             ("finalize_response", self._finalize_response_node),
@@ -1733,7 +2487,12 @@ class AgenticRAGService:
         workflow.add_edge("route_query", "execute_searches")
         workflow.add_edge("execute_searches", "link_primary_secondary")
         workflow.add_edge("link_primary_secondary", "synthesize_answer")
-        workflow.add_edge("synthesize_answer", "verify_claims")
+        workflow.add_edge("synthesize_answer", "check_quotes")
+        workflow.add_conditional_edges(
+            "check_quotes",
+            route_after_quote_check,
+            {"finalize": "finalize_response", "verify": "verify_claims"},
+        )
 
         def _route_after_verify(state: AgenticRAGState) -> str:
             error_type = state.get("error_type")
@@ -1753,7 +2512,11 @@ class AgenticRAGService:
             }
         )
 
-        workflow.add_edge("repair_answer", "verify_claims")
+        workflow.add_conditional_edges(
+            "repair_answer",
+            route_after_repair,
+            {"finalize": "finalize_response", "check": "check_quotes"},
+        )
         workflow.add_edge("finalize_response", END)
 
         return workflow.compile()
@@ -1764,10 +2527,24 @@ class AgenticRAGService:
             messages: List[Dict[str, str]],
             tools: List[Dict[str, Any]],
             model: str,
-            tool_choice: Optional[Dict[str, Any] | str] = None
+            tool_choice: Optional[Dict[str, Any] | str] = None,
+            router: bool = False,
     ) -> Dict[str, Any]:
-        """Call LLM Studio with function calling"""
-        url = f"{self.llm_studio_base_url}/v1/chat/completions"
+        """Call LM Studio with function calling.
+
+        :param messages: Chat messages to send.
+        :param tools: OpenAI-style tool definitions.
+        :param model: LM Studio model identifier.
+        :param tool_choice: Optional ``tool_choice`` value.
+        :param router: A router-model call: it goes to ``ROUTER_LLM_URL`` with
+            the router's timeouts, TTL, ``reasoning_effort`` and lane.
+        :returns: The raw chat-completion response.
+        :rtype: Dict[str, Any]
+        :raises ModelUnavailableError: On a timeout, a 5xx or an unloaded model
+            (:class:`RouterHostError` for a router-model call).
+        """
+        base_url = self.router_base_url if router else self.llm_studio_base_url
+        url = f"{base_url}/v1/chat/completions"
 
         payload = {
             "model": model,
@@ -1776,17 +2553,19 @@ class AgenticRAGService:
             "temperature": 0.0,
             "max_tokens": 2048
         }
-        if self.model_ttl_seconds > 0:
-            payload["ttl"] = self.model_ttl_seconds
+        if router and self.router_reasoning_effort:
+            payload["reasoning_effort"] = self.router_reasoning_effort
+        ttl = self._model_ttl(router)
+        if ttl > 0:
+            payload["ttl"] = ttl
 
         if tool_choice:
             payload["tool_choice"] = tool_choice
 
-        import httpx
-        async with lm_studio_gateway.slot(f"tools:{model}"):
-            async with httpx.AsyncClient(timeout=self.request_timeout_seconds) as client:
+        async with self._gateway(router).slot(f"tools:{model}"):
+            async with httpx.AsyncClient(timeout=self._http_timeout(router)) as client:
                 for attempt in range(2):
-                    payload["model"] = await self.resolve_model(model, force_refresh=attempt > 0)
+                    payload["model"] = await self.resolve_model(model, force_refresh=attempt > 0, router=router)
                     started = time.monotonic()
                     try:
                         response = await client.post(url, json=payload)
@@ -1794,7 +2573,11 @@ class AgenticRAGService:
                         # A timeout against the local server means it is
                         # saturated (e.g. competing training workload), which
                         # is a capacity condition, not a bug.
-                        raise ModelUnavailableError(LOCAL_MODEL_CAPACITY_MESSAGE) from exc
+                        raise self._unavailable(router, router_failure_reason(exc)) from exc
+                    except httpx.TransportError as exc:
+                        if router and self.router_url_configured:
+                            raise RouterHostError("host_connect") from exc
+                        raise
                     if not response.is_error:
                         result = response.json()
                         record_llm_call(payload["model"], result, time.monotonic() - started, with_tools=True)
@@ -1809,12 +2592,13 @@ class AgenticRAGService:
                         "LM Studio returned %s for model '%s': %s",
                         response.status_code, payload["model"], response.text
                     )
-                    if response.status_code >= 500 or _is_model_unavailable_error(response):
-                        raise ModelUnavailableError(LOCAL_MODEL_CAPACITY_MESSAGE)
+                    if response.status_code >= 500:
+                        raise self._unavailable(router, "host_http_error")
+                    if _is_model_unavailable_error(response):
+                        raise self._unavailable(router, "model_unavailable")
                     response.raise_for_status()
                 raise RuntimeError("LM Studio could not serve the request")
 
-    @weave.op()
     async def _call_llm(
             self,
             messages: List[Dict[str, str]],
@@ -1823,8 +2607,14 @@ class AgenticRAGService:
             response_format: Optional[Dict[str, Any]] = None,
             recover_reasoning: bool = False,
             max_tokens: int = 8192,
+            router: bool = False,
     ) -> str:
         """Call LM Studio without tools, auto-loading the model if not yet loaded.
+
+        Thin wrapper over :meth:`_chat_completion` for callers that only need
+        the content; callers that must react to a truncated (``"length"``)
+        completion call ``_chat_completion`` directly. Not a weave op itself:
+        ``_chat_completion`` traces every LM Studio call exactly once.
 
         :param messages: Chat messages to send.
         :param model: LM Studio model identifier.
@@ -1834,10 +2624,61 @@ class AgenticRAGService:
         :param recover_reasoning: Return the reasoning channel when content is
             empty. Safe only for JSON calls whose parser isolates the object;
             for prose calls it would leak chain-of-thought into the answer.
+        :param max_tokens: Output token cap for the completion.
+        :param router: A router-model call (see :meth:`_chat_completion`).
         :returns: The model's response content string.
         :rtype: str
         """
-        url = f"{self.llm_studio_base_url}/v1/chat/completions"
+        content, _finish_reason = await self._chat_completion(
+            messages=messages,
+            model=model,
+            temperature=temperature,
+            response_format=response_format,
+            recover_reasoning=recover_reasoning,
+            max_tokens=max_tokens,
+            router=router,
+        )
+        return content
+
+    @weave.op()
+    async def _chat_completion(
+            self,
+            messages: List[Dict[str, str]],
+            model: str,
+            temperature: float = 0.7,
+            response_format: Optional[Dict[str, Any]] = None,
+            recover_reasoning: bool = False,
+            max_tokens: int = 8192,
+            reasoning_effort: Optional[str] = None,
+            router: bool = False,
+    ) -> Tuple[str, Optional[str]]:
+        """Call LM Studio without tools and report why generation stopped.
+
+        :param messages: Chat messages to send.
+        :param model: LM Studio model identifier.
+        :param temperature: Sampling temperature.
+        :param response_format: Optional OpenAI-style ``response_format`` payload
+            (e.g. a ``json_schema`` spec) enforcing structured output.
+        :param recover_reasoning: Return the reasoning channel when content is
+            empty. Safe only for JSON calls whose parser isolates the object;
+            for prose calls it would leak chain-of-thought into the answer.
+        :param max_tokens: Output token cap for the completion.
+        :param reasoning_effort: Per-call ``reasoning_effort`` override. When
+            ``None``, a router-model call sends ``ROUTER_REASONING_EFFORT`` if
+            set; otherwise the global ``SYNTHESIS_REASONING_EFFORT`` is sent,
+            and only to the synthesis and verification models.
+        :param router: A router-model call: it goes to ``ROUTER_LLM_URL`` with
+            the router's timeouts, TTL, ``reasoning_effort`` and lane.
+        :returns: The response content and ``choices[0].finish_reason``
+            (``"length"`` when the output was cut off at ``max_tokens``).
+        :rtype: Tuple[str, Optional[str]]
+        :raises ModelUnavailableError: On a timeout, a 5xx or unloaded-model
+            reply (:class:`RouterHostError` for a router-model call), or (as
+            :class:`MalformedCompletionError`) a 2xx body that is not a chat
+            completion.
+        """
+        base_url = self.router_base_url if router else self.llm_studio_base_url
+        url = f"{base_url}/v1/chat/completions"
 
         payload = {
             "model": model,
@@ -1848,27 +2689,48 @@ class AgenticRAGService:
             # content.
             "max_tokens": max_tokens
         }
-        if self.reasoning_effort and model in (self.synthesis_model, self.verification_model):
-            payload["reasoning_effort"] = self.reasoning_effort
-        if self.model_ttl_seconds > 0:
-            payload["ttl"] = self.model_ttl_seconds
+        effort = reasoning_effort or (router and self.router_reasoning_effort) or (
+            self.reasoning_effort
+            if model in (self.synthesis_model, self.verification_model)
+            else None
+        )
+        if effort:
+            payload["reasoning_effort"] = effort
+        ttl = self._model_ttl(router)
+        if ttl > 0:
+            payload["ttl"] = ttl
         if response_format is not None:
             payload["response_format"] = response_format
 
-        import httpx
-        async with lm_studio_gateway.slot(f"chat:{model}"):
-            async with httpx.AsyncClient(timeout=self.request_timeout_seconds) as client:
+        async with self._gateway(router).slot(f"chat:{model}"):
+            async with httpx.AsyncClient(timeout=self._http_timeout(router)) as client:
                 result = None
+                message: Dict[str, Any] = {}
                 for attempt in range(2):
-                    payload["model"] = await self.resolve_model(model, force_refresh=attempt > 0)
+                    payload["model"] = await self.resolve_model(model, force_refresh=attempt > 0, router=router)
                     started = time.monotonic()
                     try:
                         response = await client.post(url, json=payload)
                     except httpx.TimeoutException as exc:
                         # Same capacity semantics as the tools variant above.
-                        raise ModelUnavailableError(LOCAL_MODEL_CAPACITY_MESSAGE) from exc
+                        raise self._unavailable(router, router_failure_reason(exc)) from exc
+                    except httpx.TransportError as exc:
+                        if router and self.router_url_configured:
+                            raise RouterHostError("host_connect") from exc
+                        raise
                     if not response.is_error:
-                        result = response.json()
+                        try:
+                            result = response.json()
+                            message = result["choices"][0]["message"]
+                        except (ValueError, KeyError, IndexError, TypeError) as exc:
+                            # A 2xx body that is not a chat completion (an error
+                            # object, HTML, no choices) means the server could not
+                            # serve the call: an outage, not a pipeline bug.
+                            logger.error(
+                                "LM Studio returned a malformed completion for model '%s': %.200s",
+                                payload["model"], response.text,
+                            )
+                            raise MalformedCompletionError(LOCAL_MODEL_CAPACITY_MESSAGE) from exc
                         record_llm_call(payload["model"], result, time.monotonic() - started)
                         break
                     if attempt == 0 and _is_model_unavailable_error(response):
@@ -1881,13 +2743,14 @@ class AgenticRAGService:
                         "LM Studio returned %s for model '%s': %s",
                         response.status_code, payload["model"], response.text
                     )
-                    if response.status_code >= 500 or _is_model_unavailable_error(response):
-                        raise ModelUnavailableError(LOCAL_MODEL_CAPACITY_MESSAGE)
+                    if response.status_code >= 500:
+                        raise self._unavailable(router, "host_http_error")
+                    if _is_model_unavailable_error(response):
+                        raise self._unavailable(router, "model_unavailable")
                     response.raise_for_status()
                 if result is None:
                     raise RuntimeError("LM Studio could not serve the request")
 
-        message = result["choices"][0]["message"]
         content = str(message.get("content") or "")
         if not content.strip():
             # LM Studio quirk: with reasoning models under response_format,
@@ -1905,7 +2768,7 @@ class AgenticRAGService:
                     "LM Studio returned empty content for '%s' with %s reasoning chars; "
                     "not recovering for a prose call", model, len(fallback),
                 )
-        return content
+        return content, llm_finish_reason(result)
 
     async def load_model(self, model_id: str) -> None:
         """Warm-load a model in LM Studio via Just-In-Time loading.
@@ -1923,10 +2786,21 @@ class AgenticRAGService:
         :meth:`is_model_allowed` first; this method does not accept arbitrary
         strings from untrusted callers without that check.
 
+        With ``ROUTER_LLM_URL`` set, the router model is never warm-loaded on
+        either host: it is pinned on the router host, and loading it on the
+        Studio would evict the pinned chat models.
+
         :param model_id: The LM Studio model identifier to warm-load.
-        :raises ValueError: If the model is not in LM Studio's downloaded set.
+        :raises ValueError: If the model is not in LM Studio's downloaded set,
+            or is the router model while ``ROUTER_LLM_URL`` is set.
         :raises httpx.HTTPStatusError: If LM Studio returns an error response.
         """
+        if (
+            self.router_url_configured
+            and model_id == self.router_model
+            and model_id not in (self.synthesis_model, self.verification_model)
+        ):
+            raise ValueError(f"Router model {model_id!r} is served by ROUTER_LLM_URL and is never JIT-loaded")
         if not await self.is_model_allowed(model_id):
             raise ValueError(f"Unknown model: {model_id!r}")
 
@@ -2008,7 +2882,7 @@ Rules:
             f"CONVERSATION SO FAR:\n{transcript}\n\nLATEST USER MESSAGE:\n{message}{hint}"
         )
 
-        reply = await self._call_resolver(self._RESOLVE_QUERY_SYSTEM_PROMPT, user_message)
+        reply = await self._call_resolver(self._RESOLVE_QUERY_SYSTEM_PROMPT, user_message, state)
         if reply is None:
             state["processing_steps"].append(
                 "Could not resolve follow-up context; searching the message as written"
@@ -2029,7 +2903,7 @@ Rules:
             # it; a dedicated rewrite pass succeeds where the combined
             # classify-and-rewrite reply repeated the message.
             logger.info("Follow-up rewrite rejected (%s); running dedicated rewrite pass", reason)
-            rewrite_reply = await self._call_resolver(self._REWRITE_QUERY_SYSTEM_PROMPT, user_message) or ""
+            rewrite_reply = await self._call_resolver(self._REWRITE_QUERY_SYSTEM_PROMPT, user_message, state) or ""
             candidate = next(
                 (line for line in rewrite_reply.splitlines() if line.strip()), ""
             )
@@ -2048,15 +2922,24 @@ Rules:
             logger.info("Follow-up %r kept as written: %s", message, reason)
         return state
 
-    async def _call_resolver(self, system_prompt: str, user_message: str) -> Optional[str]:
+    async def _call_resolver(
+        self,
+        system_prompt: str,
+        user_message: str,
+        state: Optional[AgenticRAGState] = None,
+    ) -> Optional[str]:
         """Run one follow-up-resolution call on the router model.
 
         The resolver is an enhancement: on any failure other than model
         capacity the pipeline continues on the literal message, so errors are
-        logged and reported as ``None`` rather than raised.
+        logged and reported as ``None`` rather than raised. A malformed reply
+        (:class:`MalformedCompletionError`) is such a failure. With
+        ``ROUTER_FALLBACK=spine`` a router-host failure is one too, recorded
+        as ``router_fallback``.
 
         :param system_prompt: Resolver or rewrite instructions.
         :param user_message: Rendered transcript plus the latest message.
+        :param state: Current RAG state, where a spine fallback is recorded.
         :returns: The model reply, or ``None`` when the call failed.
         :rtype: Optional[str]
         :raises ModelUnavailableError: When the local model cannot serve requests.
@@ -2070,10 +2953,15 @@ Rules:
                 model=self.router_model,
                 temperature=0.0,
                 recover_reasoning=True,
+                router=True,
             )
-        except ModelUnavailableError:
-            raise
         except Exception as exc:
+            reason = self._spine_fallback_reason(exc)
+            if reason is not None:
+                self._record_router_fallback(state, reason, "using the message as written")
+                return None
+            if isinstance(exc, ModelUnavailableError) and not isinstance(exc, MalformedCompletionError):
+                raise
             logger.warning("Follow-up resolution call failed; using the literal message: %s", exc)
             return None
 
@@ -2265,13 +3153,22 @@ Translate only the topical content words; do not translate scholar names or shel
         }]
 
         query_plan: Optional[QueryPlan] = None
+        fallback_reason: Optional[str] = None
         for attempt in range(2):
-            response = await self._call_llm_with_tools(
-                messages=messages,
-                tools=tools,
-                model=self.router_model,
-                tool_choice="required"
-            )
+            try:
+                response = await self._call_llm_with_tools(
+                    messages=messages,
+                    tools=tools,
+                    model=self.router_model,
+                    tool_choice="required",
+                    router=True,
+                )
+            except Exception as exc:
+                fallback_reason = self._spine_fallback_reason(exc)
+                if fallback_reason is None:
+                    raise
+                self._record_router_fallback(state, fallback_reason, "bibliography-only plan")
+                break
             query_plan = self._parse_router_plan(response, state)
             if query_plan is not None:
                 break
@@ -2305,7 +3202,11 @@ Translate only the topical content words; do not translate scholar names or shel
                 ],
                 needs_primary_secondary_linking=True,
                 is_followup=bool(state.get("is_followup")),
-                reasoning="Fallback: bibliography-only search (router produced no tool call)"
+                reasoning=(
+                    f"Fallback: bibliography-only search (router_fallback: {fallback_reason})"
+                    if fallback_reason
+                    else "Fallback: bibliography-only search (router produced no tool call)"
+                ),
             )
 
         query_plan = self._drop_ungrounded_shelfmark_actions(query_plan, state)
@@ -2433,7 +3334,10 @@ Translate only the topical content words; do not translate scholar names or shel
         only_scholar_lookup = all(
             action.search_type == "graph_scholar" for action in query_plan.actions
         )
-        if not has_bibliography_action or already_hebrew or only_scholar_lookup:
+        # After a spine fallback the router host is down for this turn; the
+        # variant is optional, so skip it rather than wait on the host again.
+        router_down = bool(state.get("router_fallback"))
+        if not has_bibliography_action or already_hebrew or only_scholar_lookup or router_down:
             return query_plan
 
         try:
@@ -2451,6 +3355,7 @@ Translate only the topical content words; do not translate scholar names or shel
                 model=self.router_model,
                 temperature=0.0,
                 recover_reasoning=True,
+                router=True,
             )
         except Exception as exc:
             logger.warning("Hebrew search-variant translation failed: %s", exc)
@@ -2942,9 +3847,12 @@ Translate only the topical content words; do not translate scholar names or shel
         :param state: Current LangGraph RAG state.
         :param topical_terms: Distinctive terms that no retrieved page contained.
         :param attempted_query: The focused query already tried.
-        :returns: Up to two replacement bibliography search actions.
+        :returns: Up to two replacement bibliography search actions; none
+            after a spine fallback this turn (the router host is down).
         :rtype: List[SearchAction]
         """
+        if state.get("router_fallback"):
+            return []
         alias_hint = ", ".join(expand_query_aliases(search_query(state))[:10]) or "none known"
         prompt = f"""Retrieval failed to find material on a user's question about the Cairo Genizah
 bibliography, and you must reformulate the search.
@@ -2969,6 +3877,7 @@ Return ONLY valid JSON:
                 model=self.router_model,
                 temperature=0.0,
                 recover_reasoning=True,
+                router=True,
             )
             parsed = extract_json_object(raw, anchor_key="searches") or {}
         except Exception as exc:
@@ -3297,6 +4206,9 @@ Rules:
    Format quotes as: **Author**, p. X: "quote text"
    Always wrap a cited author's name in ** so it renders bold, in quoted and
    unquoted citations alike (e.g. **Goitein**, p. 112).
+   Copy every quotation exactly as the source words it, and use … only to mark omitted
+   words. Put punctuation outside the closing quote mark ("quote text". not "quote text.").
+   Italicise work titles (*A Mediterranean Society*) and never put them in double quotes.
 2. Every factual claim must cite a specific retrieved source with page number.
    Do not draw on background knowledge — only the retrieved chunks.
 3. When a retrieved source identifies a manuscript by shelf mark, cite that shelf mark
@@ -3316,8 +4228,8 @@ Rules:
    was retrieved. An unrelated page about medicine, trade, or magic is not a partial answer to
    a question about liturgy — it is silence. Only material that bears on the user's actual
    question belongs in the response.
-6. CRITICAL — QUOTES: Only use text in quotation marks if it appears verbatim (or near-verbatim)
-   in "Original page text (quoteable)." Never quote a generated catalog summary. Do not
+6. CRITICAL — QUOTES: Only use text in quotation marks if it appears verbatim in
+   "Original page text (quoteable)." Never quote a generated catalog summary. Do not
    construct plausible-sounding quotes.
    If you want to represent what a scholar argued, paraphrase with attribution instead.
 7. The structured catalog and relationship data is metadata, not prose scholarship. You may
@@ -3498,6 +4410,35 @@ evidence above, following their distinct provenance rules."""
         },
     }
 
+    _REPAIR_KEEP_RESPONSE_FORMAT: Dict[str, Any] = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "paragraph_revisions_or_keeps",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    # The revision shape of _REPAIR_RESPONSE_FORMAT, which the
+                    # smoothing call keeps using unchanged.
+                    "revisions": _REPAIR_RESPONSE_FORMAT["json_schema"]["schema"]["properties"]["revisions"],
+                    "keeps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "claim_id": {"type": "integer"},
+                                "source_number": {"type": "integer"},
+                                "supporting_quote": {"type": "string"},
+                            },
+                            "required": ["claim_id", "source_number", "supporting_quote"],
+                        },
+                    },
+                },
+                "required": ["revisions", "keeps"],
+            },
+        },
+    }
+
     @weave.op()
     async def _repair_answer_node(self, state: AgenticRAGState) -> AgenticRAGState:
         """Surgically revise only the paragraphs containing hard-rejected claims.
@@ -3506,12 +4447,37 @@ evidence above, following their distinct provenance rules."""
         claims are spliced back byte-identical, so repeated repairs converge on
         the error sites instead of re-rolling good prose. Rejected claims that
         cannot be located in the draft are downgraded to user-visible soft
-        flags rather than risking a whole-answer rewrite.
+        flags rather than risking a whole-answer rewrite; when none can be
+        located, the error is cleared and ``repair_noop`` ends the loop.
+
+        Model-judged claims (every type but the deterministic quote and
+        shelf-mark claims of repair mode) follow the KEEP protocol: the model
+        must fix each numbered claim or keep it with a supporting quote copied
+        from a numbered source, which ``quote_check`` verifies. A verified keep
+        leaves the sentence in place (a short leading connective allowed) with
+        a "Disputed" soft flag and records it in ``disputed_sentences``. An
+        unkept claim whose exact sentence is still in its paragraph (left
+        unchanged up to whitespace and typography, or the reply was unusable
+        or dropped a protected quote) loses that sentence by offset. If those
+        removals leave no answer prose, ``FABRICATED_CLAIMS`` stays
+        (with no claims left to remove) and ``repair_deterministic`` sends the
+        graph to the finalizer, which returns the verified fallback. Otherwise,
+        when no model text was applied, the removals get one guarded smoothing
+        pass and ``repair_deterministic`` sends the graph straight to the
+        finalizer.
+
+        Deterministic claims keep the earlier handling: an unusable or
+        rejected revision falls back to fuzzy sentence removal, and a repair
+        that changes nothing beyond the offset removals sets ``repair_noop``
+        with ``FABRICATED_CLAIMS`` kept and ``excluded_claims`` narrowed to the
+        deterministic claims, so the finalizer removes their sentences.
 
         :param state: Current LangGraph RAG state after failed verification.
         :returns: State containing a minimally revised draft answer.
         :rtype: AgenticRAGState
         """
+        state["repair_noop"] = False
+        state["repair_deterministic"] = False
         rejected_claims = state.get("excluded_claims", [])
         if not rejected_claims:
             return state
@@ -3522,10 +4488,10 @@ evidence above, following their distinct provenance rules."""
             state.get("bibliography_results", []),
             state.get("graph_results", []),
         )
+        # Same matcher as the active quote gate (check_quotes in delete mode),
+        # so every quotation it verified is protected from the repair.
         supported_quotes = [
-            quote
-            for quote in extract_direct_quotes(draft)
-            if find_quote_source(quote, sources) is not None
+            quote for quote, _source_number in verified_draft_quotes(draft, sources, self.quote_failure_mode)
         ]
 
         def _paragraph_index_of(sentence: str) -> Optional[int]:
@@ -3534,7 +4500,21 @@ evidence above, following their distinct provenance rules."""
                     return index
             return None
 
-        claims_by_paragraph: Dict[int, List[Dict[str, str]]] = {}
+        def _drops_protected_quote(original: str, revised: str) -> bool:
+            """Return whether a revision loses a protected quote of the original paragraph.
+
+            :param original: The paragraph before repair.
+            :param revised: The model's revision of it.
+            :returns: ``True`` when a verified quotation would be dropped.
+            :rtype: bool
+            """
+            return any(
+                _normalize_verification_text(quote) in _normalize_verification_text(original)
+                and _normalize_verification_text(quote) not in _normalize_verification_text(revised)
+                for quote in supported_quotes
+            )
+
+        claims_by_paragraph: Dict[int, List[Dict[str, Any]]] = {}
         unlocatable: List[Dict[str, str]] = []
         for claim in rejected_claims:
             sentence = locate_claim_sentence(str(claim.get("text") or ""), draft)
@@ -3566,58 +4546,39 @@ evidence above, following their distinct provenance rules."""
 
         repair_number = state.get("retry_count", 1)
         if not claims_by_paragraph:
+            # Every rejection is already a soft flag; re-verifying the same
+            # draft would only repeat the verdict.
             state["error"] = None
             state["error_type"] = None
+            state["repair_noop"] = True
             return state
 
+        # CLAIM 1, CLAIM 2, ... in paragraph order across the prompt.
+        anchored = [
+            claim for index in sorted(claims_by_paragraph) for claim in claims_by_paragraph[index]
+        ]
+        for claim_id, claim in enumerate(anchored, start=1):
+            claim["claim_id"] = claim_id
+        model_claims = {
+            claim["claim_id"]: claim for claim in anchored
+            if claim.get("type") not in DETERMINISTIC_CLAIM_TYPES
+        }
+        has_deterministic_claims = len(model_claims) < len(anchored)
         sources_text = "\n\n".join(
             str(source["prompt_text"]) for source in sources
         ) or "No sources retrieved."
-        paragraph_sections: List[str] = []
-        for index in sorted(claims_by_paragraph):
-            problems = "\n".join(
-                f"  - Sentence: {claim['sentence']}\n"
-                f"    Rejected claim: {str(claim.get('text') or '')[:200]}\n"
-                f"    Reason: {str(claim.get('reason') or 'Not supported')[:200]}"
-                for claim in claims_by_paragraph[index]
-            )
-            paragraph_sections.append(
-                f"PARAGRAPH {index}:\n{paragraphs[index]}\n\nPROBLEMS IN PARAGRAPH {index}:\n{problems}"
-            )
-        protected_quote_text = (
-            "\n".join(f'- "{quote}"' for quote in supported_quotes) if supported_quotes else "None"
+        repair_prompt = build_repair_prompt(
+            paragraphs, claims_by_paragraph, supported_quotes, sources_text, repair_number
         )
 
-        repair_prompt = f"""You are a conservative copy editor. Revise ONLY the paragraphs below from a scholarly
-answer; every other paragraph of the answer is verified and will be kept unchanged
-automatically. This is targeted repair {repair_number} of {MAX_VERIFICATION_REPAIR_ATTEMPTS}.
-
-For each listed paragraph, fix exactly the listed problems and nothing else:
-- Delete or correct only the offending sentence or clause; a correction must be directly
-  supported by a numbered source below.
-- Keep every other sentence of the paragraph verbatim.
-- Do not add new factual claims, quotations, shelf marks, or citations.
-- If nothing in a paragraph can be salvaged, return an empty revised_text to delete it.
-- Keep transitions natural: if removing a sentence breaks the flow, you may minimally adjust
-  the adjacent connective wording without changing any factual content.
-
-These verified quotations must remain verbatim wherever they occur:
-{protected_quote_text}
-
-NUMBERED EVIDENCE:
-{sources_text}
-
-{chr(10).join(paragraph_sections)}
-
-Return revisions for every listed paragraph index."""
-
         revised_by_index: Dict[int, str] = {}
+        keeps: Any = []
         try:
             raw_response = await self._call_llm(
                 messages=[{"role": "user", "content": repair_prompt}],
                 model=state.get("synthesis_model_override") or self.synthesis_model,
                 temperature=0.0,
-                response_format=self._REPAIR_RESPONSE_FORMAT,
+                response_format=self._REPAIR_KEEP_RESPONSE_FORMAT,
                 recover_reasoning=True,
             )
             parsed_revisions = extract_json_object(raw_response, anchor_key="revisions") or {}
@@ -3625,42 +4586,357 @@ Return revisions for every listed paragraph index."""
                 index = revision.get("paragraph_index")
                 if isinstance(index, int) and index in claims_by_paragraph:
                     revised_by_index[index] = str(revision.get("revised_text") or "")
+            keeps = parsed_revisions.get("keeps", [])
         except Exception as exc:
             logger.error("Paragraph repair call failed; using deterministic removal: %s", exc)
+        kept, keeps_rejected = verify_repair_keeps(keeps, set(model_claims), build_quote_haystacks(sources))
 
-        removed_or_revised = 0
+        model_text_applied = False
         for index, claims in claims_by_paragraph.items():
             original_paragraph = paragraphs[index]
             revised = revised_by_index.get(index)
-            if revised is None:
-                revised = remove_sentences_containing(
-                    original_paragraph,
-                    [str(claim.get("text") or "") for claim in claims],
-                )
-            # A revision may not drop a protected quote that the original
-            # paragraph contained; fall back to deterministic removal.
-            for quote in supported_quotes:
-                normalized_quote = _normalize_verification_text(quote)
-                if (
-                    normalized_quote in _normalize_verification_text(original_paragraph)
-                    and normalized_quote not in _normalize_verification_text(revised)
-                ):
-                    revised = remove_sentences_containing(
-                        original_paragraph,
-                        [str(claim.get("text") or "") for claim in claims],
-                    )
-                    break
-            paragraphs[index] = revised
-            removed_or_revised += len(claims)
+            if revised is None or _drops_protected_quote(original_paragraph, revised):
+                # Unusable or rejected revision: deterministic claims get the
+                # fuzzy removal as before; model-judged claims are removed by
+                # offset below unless kept.
+                deterministic_texts = [
+                    str(claim.get("text") or "") for claim in claims
+                    if claim.get("type") in DETERMINISTIC_CLAIM_TYPES
+                ]
+                if deterministic_texts:
+                    paragraphs[index] = remove_sentences_containing(original_paragraph, deterministic_texts)
+            elif not is_echoed_paragraph(revised, original_paragraph):
+                paragraphs[index] = revised
+                model_text_applied = True
+            # Otherwise the reply echoed the paragraph (up to whitespace and
+            # typography) and the original stays.
 
-        state["draft_answer"] = "\n\n".join(
-            paragraph for paragraph in paragraphs if paragraph.strip()
+        # "Unchanged" is not an answer: an unkept model-judged claim whose exact
+        # sentence survived is removed by offset, never by a fuzzy lookup.
+        forced = list(dict.fromkeys(
+            (index, claim["sentence"])
+            for index, claims in claims_by_paragraph.items()
+            for claim in claims
+            if claim["claim_id"] in model_claims
+            and claim["claim_id"] not in kept
+            and claim["sentence"] in paragraphs[index]
+        ))
+        repaired, gap_offsets = remove_sentences_by_offset(paragraphs, forced)
+        for claim_id, (source_number, quote) in kept.items():
+            claim = model_claims[claim_id]
+            kept_sentence = locate_kept_sentence(claim["sentence"], str(claim.get("text") or ""), repaired)
+            if kept_sentence is None:
+                # Rewritten by the model, or removed for another claim.
+                continue
+            reason = (
+                "Disputed: the verifier judged this contradicted, but "
+                f'SOURCE {source_number} reads: "{bound_direct_quote(quote)}"'
+            )
+            state.setdefault("soft_flagged_claims", []).append({
+                "type": claim.get("type") or "factual_claim",
+                "text": str(claim.get("text") or ""),
+                "reason": reason,
+            })
+            state.setdefault("disputed_sentences", {})[kept_sentence] = reason
+        counts = state.setdefault("repair_counts", {})
+        for key, value in zip(REPAIR_COUNT_KEYS, (len(kept), keeps_rejected, len(forced))):
+            counts[key] = counts.get(key, 0) + value
+        logger.info(
+            "Targeted repair %s: model_text_applied=%s keeps_verified=%s keeps_rejected=%s "
+            "forced_removals=%s",
+            repair_number, model_text_applied, len(kept), keeps_rejected, len(forced),
         )
+        keep_note = (
+            f"; kept {len(kept)} claims on verified source quotes and removed {len(forced)} "
+            "unchanged rejected sentences"
+        )
+
+        state["draft_answer"] = repaired
+        if forced and not has_answer_prose(repaired):
+            # Whether or not model text was applied: FABRICATED_CLAIMS with no
+            # claims left to remove makes the finalizer return the verified
+            # fallback instead of an empty or label-only answer. A short
+            # remnant with real answer text ships.
+            state["repair_deterministic"] = True
+            state["excluded_claims"] = []
+            state["processing_steps"].append(
+                f"Targeted repair {repair_number}/{MAX_VERIFICATION_REPAIR_ATTEMPTS}{keep_note}; "
+                "nothing remained, returning the verified fallback"
+            )
+            return state
+        if model_text_applied or has_deterministic_claims:
+            # The draft with only the offset removals applied.
+            baseline, _baseline_gaps = remove_sentences_by_offset(draft.split("\n\n"), forced)
+            if repaired.split() == baseline.split():
+                # Normally reached only with deterministic claims (repair mode): every
+                # model-judged claim was kept or removed by offset, and the
+                # revision changed nothing else (or was rejected, with nothing
+                # the fuzzy removal could find); compared word by word, as
+                # rejoining the paragraphs can change blank lines alone. Keep
+                # FABRICATED_CLAIMS so the finalizer removes the deterministic
+                # claims' sentences, as after the last repair round, without
+                # the extra rounds.
+                state["repair_noop"] = True
+                state["excluded_claims"] = [
+                    {key: value for key, value in claim.items() if key not in ("sentence", "claim_id")}
+                    for claim in anchored
+                    if claim["claim_id"] not in model_claims
+                ]
+                logger.info(
+                    "Targeted repair %s changed nothing; finalizing without re-verification",
+                    repair_number,
+                )
+                state["processing_steps"].append(
+                    f"Targeted repair {repair_number}/{MAX_VERIFICATION_REPAIR_ATTEMPTS} changed "
+                    f"nothing; finalizing without another verification pass"
+                )
+                return state
+            state["error"] = None
+            state["error_type"] = None
+            state["processing_steps"].append(
+                f"Targeted repair {repair_number}/{MAX_VERIFICATION_REPAIR_ATTEMPTS}: revised "
+                f"{len(claims_by_paragraph)} paragraphs covering {len(anchored)} rejected claims"
+                + (keep_note if kept or forced else "")
+            )
+            return state
+
+        # No model text was applied: every claim was kept on a verified quote
+        # or lost its sentence by offset, so there is nothing new to verify.
+        state["repair_deterministic"] = True
+        smoothing = "skipped"
+        if forced:
+            state["draft_answer"], smoothing, _outcomes = await self._smooth_after_deletion(
+                repaired, gap_offsets
+            )
         state["error"] = None
         state["error_type"] = None
         state["processing_steps"].append(
-            f"Targeted repair {repair_number}/{MAX_VERIFICATION_REPAIR_ATTEMPTS}: revised "
-            f"{len(claims_by_paragraph)} paragraphs covering {removed_or_revised} rejected claims"
+            f"Targeted repair {repair_number}/{MAX_VERIFICATION_REPAIR_ATTEMPTS}{keep_note} "
+            f"(smoothing {smoothing}); finalizing without another verification pass"
+        )
+        return state
+
+    async def _request_smoothing(self, marked: Dict[int, str]) -> Tuple[Dict[int, str], Optional[str]]:
+        """Make the one smoothing call and parse its paragraph revisions.
+
+        :param marked: Paragraph index mapped to its text with gap markers.
+        :returns: The revised text per requested paragraph index (first
+            revision wins) and ``None``, or ``{}`` and the failure reason:
+            ``"unavailable"`` (model unavailable or HTTP error), ``"length"``
+            (output cut off) or ``"parse_error"``.
+        :rtype: Tuple[Dict[int, str], Optional[str]]
+        """
+        try:
+            raw, finish_reason = await self._chat_completion(
+                messages=[{"role": "user", "content": build_quote_smoothing_prompt(marked)}],
+                model=self.quote_smoothing_model,
+                temperature=0.0,
+                response_format=self._REPAIR_RESPONSE_FORMAT,
+                recover_reasoning=True,
+                max_tokens=QUOTE_SMOOTHING_MAX_TOKENS,
+                reasoning_effort=self.quote_smoothing_reasoning_effort,
+            )
+        except (ModelUnavailableError, httpx.HTTPError) as exc:
+            # Smoothing is optional: failing to smooth must never fail the answer.
+            logger.warning("Quote smoothing call failed; keeping the unsmoothed text: %r", exc)
+            return {}, "unavailable"
+        if finish_reason == "length":
+            return {}, "length"
+        parsed = extract_json_object(raw, anchor_key="revisions")
+        revisions = parsed.get("revisions") if parsed else None
+        if not isinstance(revisions, list):
+            return {}, "parse_error"
+        revised_by_index: Dict[int, str] = {}
+        for revision in revisions:
+            index = revision.get("paragraph_index") if isinstance(revision, dict) else None
+            if isinstance(index, int) and index in marked:
+                revised_by_index.setdefault(index, str(revision.get("revised_text") or ""))
+        return revised_by_index, None
+
+    async def _smooth_after_deletion(
+        self,
+        draft: str,
+        gap_offsets: Dict[int, List[int]],
+    ) -> Tuple[str, str, Dict[int, str]]:
+        """Smooth the transitions left where quote-check deletions removed sentences.
+
+        One call to the smoothing model covers at most
+        ``QUOTE_SMOOTHING_MAX_PARAGRAPHS`` affected paragraphs, each sent with
+        a gap marker where a sentence was removed and no evidence. Each
+        rewrite must pass ``quote_check.smoothing_violation``; a rejected
+        paragraph, and every paragraph after a failed call (model unavailable,
+        HTTP error, ``finish_reason == "length"``, unparseable output), keeps
+        its unsmoothed text. Smoothing never fails the answer.
+
+        :param draft: The post-deletion draft.
+        :param gap_offsets: For each paragraph (index into
+            ``draft.split("\\n\\n")``) that lost a sentence but still has
+            text, offsets into its text where removed sentences used to be (see
+            ``quote_check.delete_sentences_with_gaps``).
+        :returns: The (possibly smoothed) draft; the status (``"disabled"``
+            when no smoothing model is configured, ``"skipped"`` when nothing
+            needed smoothing, ``"applied"`` when at least one paragraph was
+            smoothed, otherwise the first ``"rejected:<reason>"``); and the
+            outcome per affected paragraph (``"applied"``,
+            ``"rejected:<reason>"`` or ``"skipped"`` beyond the cap).
+        :rtype: Tuple[str, str, Dict[int, str]]
+        """
+        if not self.quote_smoothing_model:
+            return draft, "disabled", {}
+        if not gap_offsets:
+            # Every deletion removed a whole paragraph: no transition to fix.
+            return draft, "skipped", {}
+        paragraphs = draft.split("\n\n")
+        candidates = list(gap_offsets)
+        targets = candidates[:QUOTE_SMOOTHING_MAX_PARAGRAPHS]
+        outcomes: Dict[int, str] = {index: "skipped" for index in candidates}
+        marked = {index: insert_gap_markers(paragraphs[index], gap_offsets[index]) for index in targets}
+
+        revised_by_index, failure = await self._request_smoothing(marked)
+        for index in targets:
+            revised = revised_by_index.get(index)
+            if failure:
+                reason: Optional[str] = failure
+            elif revised is None:
+                reason = "missing"
+            else:
+                reason = smoothing_violation(marked[index], revised)
+            if reason:
+                outcomes[index] = f"rejected:{reason}"
+                continue
+            original = paragraphs[index]
+            leading = original[:len(original) - len(original.lstrip())]
+            trailing = original[len(original.rstrip()):]
+            paragraphs[index] = leading + revised.strip() + trailing
+            outcomes[index] = "applied"
+
+        status = summarize_smoothing(outcomes)
+        logger.info("Quote smoothing %s (per paragraph: %s)", status, outcomes)
+        return "\n\n".join(paragraphs), status, outcomes
+
+    @weave.op()
+    async def _check_quotes_node(self, state: AgenticRAGState) -> AgenticRAGState:
+        """Delete sentences whose quotation or shelf mark the sources lack.
+
+        Runs before the claim verifier. Quotations are verified by normalised
+        substring and shelf marks by canonical equivalence; the matching
+        tolerances (punctuation, case, whitespace, diacritics, Hebrew ו/י
+        spelling, omitted source footnote numerals) are documented in the
+        ``quote_check`` module docstring. In ``delete`` mode a sentence holding
+        an unverifiable item is deleted by offset, the affected paragraphs get
+        one smoothing pass, and the verified items are handed to the verify
+        node, however short the remaining answer is. Only when no answer prose
+        survives (see ``quote_check.has_answer_prose``) does
+        ``answer_too_short`` send the graph to the finalizer's verified
+        fallback. In ``repair`` mode the node only records the mode, leaving the
+        verifier's hard gate in charge.
+
+        The node runs again on every repaired draft. ``quote_check["counts"]``
+        describes the draft as first synthesized, plus the unverified
+        quotations (added to ``quotations`` and ``unverified``) and shelf marks
+        later repairs introduced;
+        ``sentences_deleted`` totals every run, so a repaired draft keeps its
+        closing note; ``smoothing`` (overall status) and
+        ``smoothing_paragraphs`` (outcome per affected paragraph) come from
+        the last run that deleted something. ``quote_check["verified"]`` is
+        re-checked on the final draft so it holds no quotation from a deleted
+        sentence.
+
+        :param state: Current LangGraph RAG state holding the draft answer.
+        :returns: State with the checked draft and ``quote_check`` recorded.
+        :rtype: AgenticRAGState
+        """
+        # Pass through: verify_claims handles these (it records an empty draft
+        # as NO_ANSWER_GENERATED).
+        if state.get("error_type") in ("NO_RELEVANT_SOURCES", "NO_ANSWER_GENERATED"):
+            return state
+        draft = str(state.get("draft_answer") or "")
+        if not draft.strip():
+            return state
+        if self.quote_failure_mode == "repair":
+            state["quote_check"] = {"mode": "repair"}
+            return state
+
+        sources = build_verification_sources(
+            state.get("bibliography_results", []),
+            state.get("graph_results", []),
+        )
+        question = str(state.get("user_query") or "")
+        result = check_quotations(draft, sources, question)
+        spans = result.unverified_offsets()
+        deleted_now = len(sentences_overlapping(draft, spans))
+        answer_too_short = False
+        smoothing = "skipped"
+        smoothing_paragraphs: Dict[int, str] = {}
+        if deleted_now:
+            draft, gap_offsets = delete_sentences_with_gaps(draft, spans)
+            if not has_answer_prose(draft):
+                # Nothing but headings, labels or lead-ins survived. A short
+                # remainder with answer text goes to the verifier like any
+                # answer.
+                answer_too_short = True
+            else:
+                draft, smoothing, smoothing_paragraphs = await self._smooth_after_deletion(
+                    draft, gap_offsets
+                )
+        # Re-check the final draft so no verified quote from a deleted sentence
+        # reaches the verifier or the fallback; the counts describe the draft
+        # before deletion.
+        verified = (
+            check_quotations(draft, sources, question).verified if deleted_now else result.verified
+        )
+        previous = state.get("quote_check") or {}
+        sentences_deleted = int(previous.get("sentences_deleted") or 0) + deleted_now
+        request_counts = dict(result.counts)
+        if previous.get("counts"):
+            # A re-check after a repair: keep the synthesized draft's counts
+            # (a re-count would repeat its surviving quotations) and add only
+            # the new unverifiable items the repair introduced. Every
+            # unverified quotation found now is new (the earlier run deleted
+            # its own), so it counts as a quotation too.
+            request_counts = dict(previous["counts"])
+            for key in ("quotations", "unverified"):
+                request_counts[key] += result.counts["unverified"]
+            request_counts["shelf_marks_unverified"] += result.counts["shelf_marks_unverified"]
+        recorded_smoothing, recorded_paragraphs = smoothing, smoothing_paragraphs
+        if not deleted_now and "smoothing" in previous:
+            # A run that deleted nothing had nothing to smooth; keep the status
+            # of the run that did.
+            recorded_smoothing = previous["smoothing"]
+            recorded_paragraphs = previous.get("smoothing_paragraphs", {})
+
+        state["draft_answer"] = draft
+        state["quote_check"] = {
+            "mode": "delete",
+            "verified": verified,
+            "unverified_spans": list(result.unverified_spans),
+            "counts": request_counts,
+            "sentences_deleted": sentences_deleted,
+            "smoothing": recorded_smoothing,
+            # Outcome per affected paragraph index ("applied",
+            # "rejected:<reason>", "skipped"); kept out of the metrics.
+            "smoothing_paragraphs": recorded_paragraphs,
+            "answer_too_short": answer_too_short,
+        }
+        counts = result.counts
+        outcome = (
+            "nothing remained, returning the verified fallback"
+            if answer_too_short
+            else f"smoothing {smoothing}"
+        )
+        state["processing_steps"].append(
+            f"Quote check: {counts['verified']}/{counts['quotations']} quotations verified, "
+            f"{counts['unverified']} quotations and {counts['shelf_marks_unverified']} shelf marks "
+            f"unverifiable; deleted {deleted_now} sentences"
+            + (f" ({outcome})" if deleted_now else "")
+        )
+        logger.info(
+            "Quote check: quotations=%s verified=%s exempt_title=%s exempt_question=%s "
+            "terms_skipped=%s unverified=%s shelf_marks_unverified=%s sentences_deleted=%s "
+            "smoothing=%s answer_too_short=%s",
+            counts["quotations"], counts["verified"], counts["exempt_title"],
+            counts["exempt_question"], counts["terms_skipped"], counts["unverified"],
+            counts["shelf_marks_unverified"], deleted_now, smoothing, answer_too_short,
         )
         return state
 
@@ -3668,10 +4944,16 @@ Return revisions for every listed paragraph index."""
     async def _verify_claims_node(self, state: AgenticRAGState) -> AgenticRAGState:
         """Verify quotes, shelf marks, and atomic claims against identical evidence.
 
-        Quotes and shelf marks are checked deterministically. The verification
-        model checks the complete proposition for every remaining factual claim,
-        including attributed, hedged, and graph-derived claims. Any unsupported
-        item triggers a constrained synthesis retry.
+        Quotes and shelf marks are checked deterministically: in ``delete``
+        mode ``check_quotes`` has already removed the unverifiable ones and its
+        verified items are recorded as supported; otherwise (``repair`` mode,
+        or no quote check in state) they are matched here as a hard gate. The
+        verification model checks the complete proposition for every remaining
+        factual claim, including attributed, hedged, and graph-derived claims.
+        A contradicted claim (or, in repair mode, an unverifiable quote or
+        shelf mark) triggers a targeted repair, except a contradicted claim in
+        a sentence an earlier repair kept on a verified source quote
+        (``disputed_sentences``), which stays a "Disputed" soft flag.
 
         :param state: Current LangGraph RAG state.
         :returns: State populated with claim-level verification results.
@@ -3707,32 +4989,38 @@ Return revisions for every listed paragraph index."""
         ) or "No sources retrieved."
 
         deterministic_claims: List[Dict[str, Any]] = []
-        for quote in extract_direct_quotes(draft):
-            source_number = find_quote_source(quote, sources)
-            deterministic_claims.append({
-                "type": "quote",
-                "text": quote,
-                "supported": source_number is not None,
-                "source_number": source_number,
-                "reasoning": (
-                    f"Near-verbatim text found in SOURCE {source_number}"
-                    if source_number is not None
-                    else "Quoted wording was not found in the supplied evidence"
-                ),
-            })
-        for shelf_mark in detect_shelfmarks(draft):
-            source_number = find_shelfmark_source(shelf_mark, sources)
-            deterministic_claims.append({
-                "type": "shelf_mark",
-                "text": shelf_mark,
-                "supported": source_number is not None,
-                "source_number": source_number,
-                "reasoning": (
-                    f"Equivalent shelf mark found in SOURCE {source_number}"
-                    if source_number is not None
-                    else "Shelf mark was not found in the supplied evidence"
-                ),
-            })
+        quote_check = state.get("quote_check") or {}
+        if quote_check.get("mode") == "delete" and "verified" in quote_check:
+            # check_quotes already deleted every sentence whose quotation or
+            # shelf mark the sources lack; only verified items remain.
+            deterministic_claims = list(quote_check["verified"])
+        else:
+            for quote in extract_direct_quotes(draft):
+                source_number = find_quote_source(quote, sources)
+                deterministic_claims.append({
+                    "type": "quote",
+                    "text": quote,
+                    "supported": source_number is not None,
+                    "source_number": source_number,
+                    "reasoning": (
+                        f"Near-verbatim text found in SOURCE {source_number}"
+                        if source_number is not None
+                        else "Quoted wording was not found in the supplied evidence"
+                    ),
+                })
+            for shelf_mark in detect_shelfmarks(draft):
+                source_number = find_shelfmark_source(shelf_mark, sources)
+                deterministic_claims.append({
+                    "type": "shelf_mark",
+                    "text": shelf_mark,
+                    "supported": source_number is not None,
+                    "source_number": source_number,
+                    "reasoning": (
+                        f"Equivalent shelf mark found in SOURCE {source_number}"
+                        if source_number is not None
+                        else "Shelf mark was not found in the supplied evidence"
+                    ),
+                })
 
         prior_excluded: List[Dict[str, str]] = []
         seen_prior: Set[tuple[str, str]] = set()
@@ -3821,12 +5109,26 @@ evidence_limitation claims, where it is null) and null otherwise.
 If the draft contains no substantive factual claims, return an empty verified_claims list.
 """
 
-        model_claims, model_summary, parse_error = await self._call_verifier(verifier_prompt)
+        # A verifier outage after the draft exists must not lose the draft:
+        # keep it and the deterministic results under a visible flag. Other
+        # exception types (bugs) still propagate.
+        verifier_unavailable = False
+        try:
+            model_claims, model_summary, parse_error = await self._call_verifier(verifier_prompt)
+        except (ModelUnavailableError, httpx.HTTPError) as exc:
+            logger.warning("Verification model unavailable; keeping the unverified draft: %r", exc)
+            model_claims, model_summary, parse_error = [], "", None
+            verifier_unavailable = True
+            state["processing_steps"].append(
+                "Verification model unavailable — answer kept without the model check."
+            )
+        state["verification_unavailable"] = verifier_unavailable
 
         verified_claim_objects: List[VerifiedClaim] = []
         hard_failures: List[Dict[str, str]] = []
         soft_flags: List[Dict[str, Any]] = []
         supported_evidence_units: List[Dict[str, Any]] = []
+        disputed_sentences: Dict[str, str] = state.get("disputed_sentences") or {}
 
         def _record(claim_type: str, claim_text: str, status: str, citation: str, reasoning: str) -> None:
             verified_claim_objects.append(VerifiedClaim(
@@ -3940,6 +5242,20 @@ If the draft contains no substantive factual claims, return an empty verified_cl
                     "reason": reasoning,
                 })
             elif verdict == "contradicted":
+                disputed_reason = (
+                    disputed_sentences.get(locate_claim_sentence(claim_text, draft) or "")
+                    if disputed_sentences
+                    else None
+                )
+                if disputed_reason:
+                    # An earlier repair kept this sentence on a verified source
+                    # quote; flag it again instead of looping the repair.
+                    _record(
+                        claim_type, claim_text, "CONTRADICTED",
+                        "Disputed by a verified source quote", reasoning,
+                    )
+                    soft_flags.append({"type": claim_type, "text": claim_text, "reason": disputed_reason})
+                    continue
                 _record(claim_type, claim_text, "CONTRADICTED", "Contradicted by sources", reasoning)
                 hard_failures.append({"type": claim_type, "text": claim_text, "reason": reasoning})
             else:
@@ -3956,6 +5272,8 @@ If the draft contains no substantive factual claims, return an empty verified_cl
                 "text": "Automatic claim verification did not complete for this answer",
                 "reason": f"The verifier returned invalid structured output: {parse_error[:200]}",
             })
+        if verifier_unavailable:
+            soft_flags.append(build_verification_unavailable_flag())
 
         for rejected in hard_failures:
             logger.warning(
@@ -4065,14 +5383,18 @@ If the draft contains no substantive factual claims, return an empty verified_cl
     ) -> tuple[List[Dict[str, Any]], str, Optional[str]]:
         """Run the claim verifier with schema-enforced output and one retry.
 
+        Invalid structured output is retried once, except when the output was
+        cut off at the token cap (``finish_reason == "length"``): an identical
+        request would be truncated again, so that attempt ends the loop.
+
         :param verifier_prompt: Full verification prompt including evidence.
         :returns: Model claim dictionaries, the verifier summary, and a parse
-            error message when both attempts returned invalid structure.
+            error message when no attempt returned valid structure.
         :rtype: tuple[List[Dict[str, Any]], str, Optional[str]]
         """
         parse_error: Optional[str] = None
         for attempt in range(2):
-            raw_response = await self._call_llm(
+            raw_response, finish_reason = await self._chat_completion(
                 messages=[{"role": "user", "content": verifier_prompt}],
                 model=self.verification_model,
                 temperature=0.0,
@@ -4095,6 +5417,10 @@ If the draft contains no substantive factual claims, return an empty verified_cl
                     "Verifier returned invalid structured output (attempt %s): %s; response=%s",
                     attempt + 1, exc, raw_response[:200],
                 )
+            if finish_reason == "length":
+                parse_error = f"output truncated at the token limit (finish_reason=length); {parse_error}"
+                logger.warning("Verifier output was truncated; not retrying an identical request")
+                break
         return [], "Claim verification did not complete", parse_error
 
     @staticmethod
@@ -4123,11 +5449,39 @@ If the draft contains no substantive factual claims, return an empty verified_cl
         "panel directly to explore relevant primary sources."
     )
 
+    _FALLBACK_LEAD_AFTER_REPAIRS = (
+        "A fully synthesized response did not pass verification after three targeted "
+        "repairs. The following source-linked account includes only claims and short "
+        "quotations that did pass verification:"
+    )
+    _FALLBACK_LEAD_AFTER_NOOP_REPAIR = (
+        "A fully synthesized response did not pass verification after targeted repair. "
+        "The following source-linked account includes only claims and short quotations "
+        "that did pass verification:"
+    )
+    _FALLBACK_LEAD_AFTER_QUOTE_REMOVAL = (
+        "Several quoted statements in the drafted answer could not be found in the sources "
+        "and were removed, leaving no answer to present. The following source-linked "
+        "account includes only claims and short quotations that were verified:"
+    )
+
     @staticmethod
-    def _build_verified_evidence_fallback(state: AgenticRAGState) -> Optional[str]:
+    def _build_verified_evidence_fallback(
+        state: AgenticRAGState,
+        quote_failure_mode: str = "repair",
+        quotes_removed: bool = False,
+    ) -> Optional[str]:
         """Build coherent source-grouped prose from verified facts and quotes.
 
-        :param state: Current RAG state after verification retry exhaustion.
+        :param state: Current RAG state after verification retry exhaustion,
+            or after the quote check left no answer prose in the draft.
+        :param quote_failure_mode: ``"delete"`` collects the draft's verified
+            quotations with the deterministic quote check's matcher;
+            ``"repair"`` (the default) with the verifier's legacy matcher.
+        :param quotes_removed: Lead with the note that unverifiable quotations
+            were removed, instead of the repair-exhaustion note (which leaves
+            out the repair count when a no-op or deterministic repair ended
+            the loop early).
         :returns: Citation-bearing evidence paragraphs, or ``None`` if nothing survived.
         :rtype: Optional[str]
         """
@@ -4140,10 +5494,8 @@ If the draft contains no substantive factual claims, return an empty verified_cl
             for source in sources
         }
         evidence_units = collect_supported_evidence_units(state)
-        for quote in extract_direct_quotes(str(state.get("draft_answer") or "")):
-            source_number = find_quote_source(quote, sources)
-            if source_number is None:
-                continue
+        draft = str(state.get("draft_answer") or "")
+        for quote, source_number in verified_draft_quotes(draft, sources, quote_failure_mode):
             evidence_units.append({
                 "type": "quote",
                 "text": bound_direct_quote(quote),
@@ -4186,16 +5538,26 @@ If the draft contains no substantive factual claims, return an empty verified_cl
                 sentences.append(f'{lead}: “{quote}”')
             paragraphs.append(f"In {citation}, " + " ".join(sentences))
 
-        return (
-            "A fully synthesized response did not pass verification after three targeted "
-            "repairs. The following source-linked account includes only claims and short "
-            "quotations that did pass verification:\n\n"
-            + "\n\n".join(paragraphs)
-        )
+        if quotes_removed:
+            lead = AgenticRAGService._FALLBACK_LEAD_AFTER_QUOTE_REMOVAL
+        elif state.get("repair_noop") or state.get("repair_deterministic"):
+            lead = AgenticRAGService._FALLBACK_LEAD_AFTER_NOOP_REPAIR
+        else:
+            lead = AgenticRAGService._FALLBACK_LEAD_AFTER_REPAIRS
+        return lead + "\n\n" + "\n\n".join(paragraphs)
 
     @weave.op()
     async def _finalize_response_node(self, state: AgenticRAGState) -> AgenticRAGState:
-        """Node: Finalize with shelf mark linking; append primary sources as catalog only"""
+        """Node: Finalize with shelf mark linking; append primary sources as catalog only.
+
+        When the quote check removed sentences, one closing note in the
+        answer's (or the question's) language is added after flag anchoring; when it left no
+        answer prose, the verified extractive fallback is returned instead.
+
+        :param state: Pipeline state after verification (or the quote check).
+        :returns: State with ``final_answer`` set.
+        :rtype: AgenticRAGState
+        """
         logger.info("Finalizing response")
 
         error_type = state.get("error_type")
@@ -4219,6 +5581,25 @@ If the draft contains no substantive factual claims, return an empty verified_cl
                 )
             state["final_answer"] = final_answer
             state["processing_steps"].append("Returned IDK response — no relevant sources.")
+            return state
+
+        if (state.get("quote_check") or {}).get("answer_too_short"):
+            # The quote check left no answer prose (every substantive sentence
+            # held an unverifiable quotation or shelf mark); error_type is None
+            # here, so without this branch an empty or label-only answer would
+            # ship.
+            state["final_answer"] = (
+                self._build_verified_evidence_fallback(
+                    state,
+                    quote_failure_mode=self.quote_failure_mode,
+                    quotes_removed=True,
+                )
+                or self._GRACEFUL_FALLBACK
+            )
+            state["processing_steps"].append(
+                "Returned verified extractive fallback: removing unverifiable quotations "
+                "left nothing of the draft to present."
+            )
             return state
 
         if error_type == "FABRICATED_CLAIMS":
@@ -4247,7 +5628,7 @@ If the draft contains no substantive factual claims, return an empty verified_cl
                     }
                     for claim in unlocatable
                 )
-            if len(cleaned) >= 200:
+            if len(cleaned) >= MIN_PRESENTABLE_ANSWER_CHARS:
                 state["draft_answer"] = cleaned
                 state["error_type"] = None
                 state["error"] = None
@@ -4257,7 +5638,9 @@ If the draft contains no substantive factual claims, return an empty verified_cl
                 )
             else:
                 state["final_answer"] = (
-                    self._build_verified_evidence_fallback(state)
+                    self._build_verified_evidence_fallback(
+                        state, quote_failure_mode=self.quote_failure_mode
+                    )
                     or self._GRACEFUL_FALLBACK
                 )
                 state["processing_steps"].append(
@@ -4279,6 +5662,13 @@ If the draft contains no substantive factual claims, return an empty verified_cl
             state["processing_steps"].append(
                 f"Flagged {len(enriched_flags)} unverified claims for user review "
                 f"({anchored} highlighted inline)"
+            )
+
+        # Added after verification and flag anchoring, so the verifier never
+        # sees it and no flag can anchor to it.
+        if int((state.get("quote_check") or {}).get("sentences_deleted") or 0) > 0:
+            final_answer = final_answer.rstrip() + "\n\n" + quote_removal_note(
+                final_answer, str(state.get("user_query") or "")
             )
 
         final_answer = self._linkify_all_shelfmarks(final_answer, state)
@@ -4559,6 +5949,13 @@ If the draft contains no substantive factual claims, return an empty verified_cl
             "verification_feedback_history": [],
             "stage_timings": {},
             "stage_calls": {},
+            "quote_check": {},
+            "repair_noop": False,
+            "repair_deterministic": False,
+            "repair_counts": {},
+            "disputed_sentences": {},
+            "verification_unavailable": False,
+            "router_fallback": None,
         }
 
         started_at = time.monotonic()
@@ -4586,6 +5983,50 @@ If the draft contains no substantive factual claims, return an empty verified_cl
             metrics=self._build_metrics(final_state, started_at, request_metrics),
         )
 
+    async def _finalize_after_stream_failure(
+            self,
+            accumulated: Dict[str, Any],
+            failed_stage: Optional[str],
+            exc: Exception,
+    ) -> Dict[str, Any]:
+        """Finalize the finished draft after a later pipeline stage failed.
+
+        Used by ``chat_stream`` only, once :func:`stream_backstop_applies`
+        holds. Errors from an earlier verify pass are cleared first, so the
+        finalizer's exhaustion branch neither deletes sentences nor swaps in
+        the extractive fallback; the answer instead carries the
+        ``verification_error`` flag, which the UI shows as its "could not be
+        double-checked" banner. The finalizer touches Neo4j and Elasticsearch
+        only, never LM Studio.
+
+        :param accumulated: State accumulated from the completed node updates;
+            updated in place.
+        :param failed_stage: The graph node that raised, if known.
+        :param exc: The exception the failing node raised.
+        :returns: The finalized state.
+        :rtype: Dict[str, Any]
+        """
+        logger.error(
+            "Pipeline stage %s failed after the draft existed; returning the draft "
+            "without full verification: %r",
+            failed_stage or "(unknown)", exc, exc_info=exc,
+        )
+        accumulated["error_type"] = None
+        accumulated["error"] = None
+        accumulated["excluded_claims"] = []
+        flags = list(accumulated.get("soft_flagged_claims") or [])
+        flag = build_verification_unavailable_flag()
+        if flag not in flags:
+            flags.append(flag)
+        accumulated["soft_flagged_claims"] = flags
+        accumulated["verification_unavailable"] = True
+        accumulated["processing_steps"] = list(accumulated.get("processing_steps") or []) + [
+            f"Verification did not complete ({type(exc).__name__} in "
+            f"{failed_stage or 'the pipeline'}); the drafted answer is returned without "
+            "full verification."
+        ]
+        return await self._timed_node("finalize_response", self._finalize_response_node)(accumulated)
+
     async def chat_stream(
             self,
             user_query: str,
@@ -4599,6 +6040,12 @@ If the draft contains no substantive factual claims, return an empty verified_cl
         result.  The ``@weave.op()`` decorator is intentionally omitted here
         because Weave does not support async generator functions and leaks a
         ``StopAsyncIteration`` (empty message) that kills the SSE stream.
+
+        Backstop: when a node other than ``finalize_response`` raises after
+        the draft exists, the draft is finalized anyway (see
+        :meth:`_finalize_after_stream_failure`) and the final event reports
+        ``success=False`` with ``error_type="VERIFICATION_INCOMPLETE"``. Any
+        other failure is re-raised. ``chat()`` has no such backstop.
 
         :param user_query: The user's question.
         :param conversation_history: Prior turns for context, if any.
@@ -4637,6 +6084,13 @@ If the draft contains no substantive factual claims, return an empty verified_cl
             "verification_feedback_history": [],
             "stage_timings": {},
             "stage_calls": {},
+            "quote_check": {},
+            "repair_noop": False,
+            "repair_deterministic": False,
+            "repair_counts": {},
+            "disputed_sentences": {},
+            "verification_unavailable": False,
+            "router_fallback": None,
         }
 
         # LangGraph's update stream fires when a node FINISHES, so the label a
@@ -4647,9 +6101,10 @@ If the draft contains no substantive factual claims, return an empty verified_cl
             "route_query": "Searching scholarly sources...",
             "execute_searches": "Fetching manuscripts mentioned by scholars...",
             "link_primary_secondary": "Synthesizing scholarly analysis...",
-            "synthesize_answer": "Verifying claims...",
+            "synthesize_answer": "Checking quotations...",
+            "check_quotes": "Verifying claims...",
             "verify_claims": "Reviewing verification results...",
-            "repair_answer": "Verifying revised claims...",
+            "repair_answer": "Checking revised quotations...",
             "finalize_response": "Finalizing response..."
         }
         initial_status = "Understanding your question..."
@@ -4683,6 +6138,7 @@ If the draft contains no substantive factual claims, return an empty verified_cl
         started_at = time.monotonic()
         current_stage = initial_status
         heartbeat_seconds = float(os.getenv("CHAT_STREAM_HEARTBEAT_SECONDS", "8"))
+        backstopped = False
 
         try:
             while True:
@@ -4704,7 +6160,16 @@ If the draft contains no substantive factual claims, return an empty verified_cl
                 if event is _DONE:
                     break
                 if isinstance(event, Exception):
-                    raise event
+                    # accumulated only holds completed updates; _timed_node
+                    # left the failing node's name in the shared metrics sink.
+                    failed_stage = request_metrics.get("active_stage")
+                    if not stream_backstop_applies(accumulated, failed_stage):
+                        raise event
+                    accumulated = await self._finalize_after_stream_failure(
+                        accumulated, failed_stage, event
+                    )
+                    backstopped = True
+                    break
 
                 for node_name, updates in event.items():
                     accumulated.update(updates)
@@ -4736,10 +6201,14 @@ If the draft contains no substantive factual claims, return an empty verified_cl
                 producer.cancel()
             _REQUEST_METRICS.reset(metrics_token)
 
+        # A backstopped answer is reported as incomplete on the response only:
+        # the finalizer branches on error_type, so accumulated never holds it.
         final_result = AgenticRAGResponse(
             answer=accumulated.get("final_answer") or "Unable to generate answer",
-            success=accumulated.get("error_type") is None,
-            error_type=accumulated.get("error_type"),
+            success=accumulated.get("error_type") is None and not backstopped,
+            error_type=(
+                STREAM_BACKSTOP_ERROR_TYPE if backstopped else accumulated.get("error_type")
+            ),
             resolved_query=self._reported_resolved_query(accumulated, user_query),
             is_followup=bool(accumulated.get("is_followup")),
             query_plan=accumulated.get("query_plan"),
